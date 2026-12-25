@@ -88,8 +88,10 @@ function settingsPatch(value: unknown): Partial<Settings> {
                   ? (DANMU_COLOR_MODES as readonly string[]).includes(field as string)
                   : key === 'speed'
                     ? SPEEDS.includes(field as Settings['speed'])
-                    : key === 'quality'
-                      ? QUALITIES.includes(field as Settings['quality'])
+                  : key === 'quality'
+                    ? QUALITIES.includes(field as Settings['quality'])
+                    : key === 'defaultLine'
+                      ? field === '' || (typeof field === 'string' && field.length <= 80 && /^[\w-]+(?:\/line\/[a-f0-9]{24})?$/.test(field))
                       : false
     if (!valid) throw new Error('INVALID_INPUT')
     result[key] = field

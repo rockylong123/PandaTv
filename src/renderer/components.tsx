@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode } from 'react'
 import { Menu } from '@base-ui/react/menu'
 import { Tooltip } from '@base-ui/react/tooltip'
 import type { IconName } from './icons/names'
@@ -225,8 +225,11 @@ export function Tabs({ items, value, onChange, variant = '' }: { items: readonly
   </div>
 }
 
-export function SelectMenu<T extends string | number>({ items, value, onChange, children, className = 'select', label, side = 'bottom', align = 'end', disabled, portalContainer }: {
+export function SelectMenu<T extends string | number>({ items, value, onChange, children, className = 'select', label, side = 'bottom', align = 'end', disabled, portalContainer, itemAction, footer, separatorAfter }: {
   items: { value: T; label: string }[]; value: T; onChange: (value: T) => void; children: ReactNode; className?: string; label?: string; side?: 'top' | 'bottom'; align?: 'start' | 'center' | 'end'; disabled?: boolean; portalContainer?: HTMLElement | null
+  itemAction?: (item: { value: T; label: string }) => { label: string; active: boolean; onClick(): void } | undefined
+  footer?: ReactNode
+  separatorAfter?: T
 }) {
   const [open, setOpen] = useState(false)
   useBackHandler(open, () => setOpen(false))
@@ -247,14 +250,39 @@ export function SelectMenu<T extends string | number>({ items, value, onChange, 
   return <Menu.Root open={open} onOpenChange={setOpen}>
     <Menu.Trigger className={className} aria-label={label} disabled={disabled}>{children}</Menu.Trigger>
     <Menu.Portal container={portalContainer ?? undefined}><Menu.Positioner className="layer-popover" side={side} align={align} sideOffset={POPUP_OFFSET_PX} collisionPadding={POPUP_OFFSET_PX}>
-      <Menu.Popup className="menu">
+      <Menu.Popup className={`menu${itemAction ? ' menu--lines' : ''}`}>
         <Menu.RadioGroup value={value} onValueChange={next => onChange(next as T)}>
           {side === 'top' && label && <Menu.GroupLabel className="menu__label">{label}</Menu.GroupLabel>}
-          {items.map(item => <Menu.RadioItem closeOnClick className="menu__item" value={item.value} key={item.value}><span>{item.label}</span><Menu.RadioItemIndicator className="menu__check"><Icon name="check" size="sm" /></Menu.RadioItemIndicator></Menu.RadioItem>)}
+          {items.map(item => {
+            const action = itemAction?.(item)
+            return <Fragment key={item.value}>
+              <Menu.RadioItem closeOnClick className="menu__item" value={item.value}>
+                {itemAction ? <span className="menu__check-slot">{item.value === value ? <Icon name="check" size="sm" /> : null}</span> : null}
+                <span className="menu__item-label">{item.label}</span>
+                {action ? <button type="button" className={`menu__pin${action.active ? ' menu__pin--on' : ''}`}
+                  title={action.label} aria-label={action.label}
+                  onPointerDown={event => event.stopPropagation()}
+                  onMouseDown={event => event.stopPropagation()}
+                  onClick={event => { event.stopPropagation(); event.preventDefault(); action.onClick() }}>
+                  <Icon name="star" size="sm" />
+                </button> : null}
+                {itemAction ? null : <Menu.RadioItemIndicator className="menu__check"><Icon name="check" size="sm" /></Menu.RadioItemIndicator>}
+              </Menu.RadioItem>
+              {separatorAfter === item.value ? <Menu.Separator className="menu__sep" /> : null}
+            </Fragment>
+          })}
         </Menu.RadioGroup>
+        {footer}
       </Menu.Popup>
     </Menu.Positioner></Menu.Portal>
   </Menu.Root>
+}
+
+export function SelectMenuFooterAction({ label, onClick, disabled }: { label: string; onClick(): void; disabled?: boolean }) {
+  return <>
+    <Menu.Separator className="menu__sep" />
+    <Menu.Item className="menu__item" disabled={disabled} onClick={onClick}><span>{label}</span></Menu.Item>
+  </>
 }
 
 export function EpisodeRangeBar({ ranges, activeFrom, onSelect }: {

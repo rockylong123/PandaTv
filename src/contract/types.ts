@@ -219,6 +219,8 @@ export interface Settings {
   skipIntro: boolean
   /** 默认清晰度 */
   quality: Quality
+  /** 默认线路（播放源 key，空表示自动） */
+  defaultLine?: string
   /** 默认倍速 */
   speed: Speed
   /** 音量 0–1 */

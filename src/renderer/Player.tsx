@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { Dialog } from '@base-ui/react/dialog'
 import { Slider } from '@base-ui/react/slider'
@@ -14,7 +14,7 @@ import type { PlaybackRuntimeRules } from '../shared/api'
 import { evaluateSwitch } from '../shared/rules/switch-budget'
 import { shouldTakeOver } from '../shared/rules/buffer'
 import type { BufferSample, BufferScene, FrameSample, SwitchEvent } from '../shared/rules/types'
-import { dataAttr, Icon, IconButton, MediaImage, SelectMenu } from './components'
+import { dataAttr, Icon, IconButton, MediaImage, SelectMenu, SelectMenuFooterAction } from './components'
 import { EpisodePicker } from './MobileEpisodes'
 import { MobilePlayerPicker } from './MobilePlayerPicker'
 import { DanmuOverlay } from './DanmuOverlay'
@@ -34,6 +34,7 @@ import { beginPlaybackMetric, recordPlaybackMetric } from '../shared/playback-me
 import { manualSwitchOffset, scorePlaybackOffsets, videoFrameSample, waitForSeek } from './playback-alignment'
 import { isAppleMobile, isMobilePlatform } from './device'
 import { checkAbort } from './abort'
+import { codecLabel, probeMediaInfo, type MediaInfoProbe } from './media-info-probe'
 
 /** A source that has shown nothing this long after it was chosen is replaced. */
 const START_MS = 15_000
@@ -58,6 +59,21 @@ const finalAnswer = (error: unknown) => error instanceof Error && FINAL_ANSWERS.
 const PREPARE_NEXT_SECONDS = 90
 const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, value))
 type ClockState = { position: number; duration: number; buffered: { start: number; end: number }[] }
+type MediaInfoSnapshot = {
+  width?: number
+  height?: number
+  videoCodec?: string
+  audioCodec?: string
+  bitrate?: number
+  estimated?: boolean
+  bandwidth?: number
+  fps?: number
+  droppedFrames?: number
+}
+const formatBitrate = (bitsPerSecond?: number) => {
+  if (!bitsPerSecond || !Number.isFinite(bitsPerSecond) || bitsPerSecond <= 0) return extra.mediaInfoUnknown
+  return bitsPerSecond >= 1_000_000 ? `${(bitsPerSecond / 1_000_000).toFixed(2)} Mbps` : `${Math.round(bitsPerSecond / 1000)} kbps`
+}
 
 function PlaybackError({ error, retry, lines, onChangeLine, portalContainer }: {
   error: unknown; retry(): void; lines?: PlaySources; onChangeLine?(key: string): void; portalContainer?: HTMLElement | null
@@ -354,6 +370,12 @@ function PlayerMedia({
   const legacyPicker = typeof WeakRef === 'undefined'
   const pickerButton = useRef<HTMLButtonElement>(null)
   const [danmuOpen, setDanmuOpen] = useState(false)
+  const [mediaInfoOpen, setMediaInfoOpen] = useState(false)
+  const [mediaInfo, setMediaInfo] = useState<MediaInfoSnapshot | null>(null)
+  const frameSample = useRef<{ at: number; totalFrames: number } | undefined>(undefined)
+  const probeInfo = useRef<MediaInfoProbe | null>(null)
+  const probeKey = useRef('')
+  const [probeTick, setProbeTick] = useState(0)
   const [danmuLoading, setDanmuLoading] = useState(false)
   const [danmuData, setDanmuData] = useState<DanmuFetchResult | null>(null)
   const [danmuKeyword, setDanmuKeyword] = useState('')
@@ -375,8 +397,8 @@ function PlayerMedia({
   const busy = (!bridgingActiveLine && playback.loading) || waiting || (resolvingAgain && !bridgingActiveLine)
   const reconnecting = request.retry && !request.userRetry && handoffPending.current
   const hideControls = idle && !error && (!busy || reconnecting) && !casting
-  const latest = useRef({ item, episode, settings: state.settings, panelOpen, danmuOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting })
-  latest.current = { item, episode, settings: state.settings, panelOpen, danmuOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting }
+  const latest = useRef({ item, episode, settings: state.settings, panelOpen, danmuOpen, mediaInfoOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting })
+  latest.current = { item, episode, settings: state.settings, panelOpen, danmuOpen, mediaInfoOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting }
   const [danmuLocal, setDanmuLocal] = useState<LocalDanmuSettings>(() => localDanmuFrom(state.settings))
   const danmuPending = useRef<Partial<Settings>>({})
   const danmuSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -491,8 +513,8 @@ function PlayerMedia({
     if (latest.current.casting) return
     idleTimer.current = setTimeout(() => {
       const current = latest.current
-      const hovered = !mobile && Boolean(root.current?.querySelector('.player__top:hover, .player__bottom:hover, .danmu-pop:hover, :focus-visible'))
-      const occupied = video.current?.paused || video.current?.seeking || current.panelOpen || current.danmuOpen || current.dragPosition !== null || current.error || document.querySelector('.menu, .cast-dialog, .line-sheet') || hovered
+      const hovered = !mobile && Boolean(root.current?.querySelector('.player__top:hover, .player__bottom:hover, .danmu-pop:hover, .player__info-pop:hover, :focus-visible'))
+      const occupied = video.current?.paused || video.current?.seeking || current.panelOpen || current.danmuOpen || current.mediaInfoOpen || current.dragPosition !== null || current.error || document.querySelector('.menu, .cast-dialog, .line-sheet') || hovered
       if (occupied) wake()
       else setIdle(true)
     }, PLAYER_IDLE_MS)
@@ -501,6 +523,74 @@ function PlayerMedia({
     setOsd({ name, text }); clearTimeout(osdTimer.current)
     osdTimer.current = setTimeout(() => setOsd(null), OSD_MS)
   }
+  const refreshMediaInfo = useCallback(() => {
+    const v = video.current
+    const instance = hls.current
+    const level = instance && instance.currentLevel >= 0 ? instance.levels[instance.currentLevel] : undefined
+    const playbackQuality = v?.getVideoPlaybackQuality?.()
+    const now = Date.now()
+    let fps: number | undefined
+    if (playbackQuality && playbackQuality.totalVideoFrames > 0) {
+      const previous = frameSample.current
+      if (previous && now > previous.at && playbackQuality.totalVideoFrames >= previous.totalFrames) {
+        fps = (playbackQuality.totalVideoFrames - previous.totalFrames) * 1000 / (now - previous.at)
+      }
+      frameSample.current = { at: now, totalFrames: playbackQuality.totalVideoFrames }
+    }
+    const width = v?.videoWidth || level?.width
+    const height = v?.videoHeight || level?.height
+    // MP4 与浏览器原生 HLS 不经过 hls.js，补充探测清单/文件头拿码率与编码
+    if (!level && currentMedia?.url) {
+      const key = `${currentMedia.format}|${currentMedia.url}|${width ?? 0}x${height ?? 0}`
+      if (probeKey.current !== key) {
+        probeKey.current = key
+        probeInfo.current = null
+        void probeMediaInfo(currentMedia.url, currentMedia.format, width || undefined, height || undefined,
+          v?.duration || currentMedia.duration).then(result => {
+            if (mounted.current && probeKey.current === key) {
+              probeInfo.current = result
+              setProbeTick(value => value + 1)
+            }
+          })
+      }
+    }
+    const probed = level ? null : probeInfo.current
+    const bitrate = level?.bitrate ?? probed?.bitrate
+    setMediaInfo({
+      width: width || undefined,
+      height: height || undefined,
+      videoCodec: codecLabel(level?.videoCodec ?? level?.codecs) ?? probed?.videoCodec,
+      audioCodec: codecLabel(level?.audioCodec) ?? probed?.audioCodec,
+      bitrate,
+      estimated: !level?.bitrate && Boolean(probed?.bitrate),
+      bandwidth: instance?.bandwidthEstimate,
+      fps: fps && fps > 0 ? fps : undefined,
+      droppedFrames: playbackQuality?.droppedVideoFrames,
+    })
+  }, [currentMedia])
+  useEffect(() => {
+    if (!mediaInfoOpen) { frameSample.current = undefined; return }
+    refreshMediaInfo()
+    const timer = setInterval(refreshMediaInfo, 1000)
+    return () => clearInterval(timer)
+  }, [mediaInfoOpen, refreshMediaInfo, probeTick])
+  const toggleMediaInfo = () => {
+    const next = !mediaInfoOpen
+    setMediaInfoOpen(next)
+    if (next) { frameSample.current = undefined; refreshMediaInfo() }
+    wake()
+  }
+  // 视频信息面板没有关闭按钮：点面板外任意位置即关闭（按钮自身在 wrap 内，由 onClick 切换）
+  useEffect(() => {
+    if (!mediaInfoOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null
+      if (target?.closest?.('.player__info-wrap')) return
+      setMediaInfoOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [mediaInfoOpen])
   const save = async (v = video.current, positionOverride?: number) => {
     if (!v || !started.current) return
     const current = latest.current
@@ -659,6 +749,12 @@ function PlayerMedia({
     setPendingLine(key)
     setRequest(value => ({ revision: value.revision + 1, retry: false, from: key }))
   }
+  const setDefaultLine = (key?: string) => {
+    const next = key && key !== state.settings.defaultLine ? key : undefined
+    void window.panda.user.dispatch({ type: 'settings', patch: { defaultLine: next ?? '' } })
+      .then(() => notify(next ? extra.defaultLineOn : extra.defaultLineOff))
+      .catch(error => notify(errorText(error)))
+  }
   const changeQuality = (value: Quality) => {
     pendingSwitch.current?.abort()
     sessionPreferences.quality = value
@@ -752,8 +848,8 @@ function PlayerMedia({
       else if (video.current && ready) await video.current.requestPictureInPicture()
     } catch { notify(extra.unavailable) }
   }
-  const controls = useRef({ save, saveVolume, play, seekTo, mute, next, leave, toggleFullscreen, toggleDanmu, setVolume, wake })
-  controls.current = { save, saveVolume, play, seekTo, mute, next, leave, toggleFullscreen, toggleDanmu, setVolume, wake }
+  const controls = useRef({ save, saveVolume, play, seekTo, mute, next, leave, toggleFullscreen, toggleDanmu, toggleMediaInfo, setVolume, wake })
+  controls.current = { save, saveVolume, play, seekTo, mute, next, leave, toggleFullscreen, toggleDanmu, toggleMediaInfo, setVolume, wake }
 
   useEffect(() => {
     if (!playback.error || resolvingAgain) return
@@ -784,13 +880,13 @@ function PlayerMedia({
     const keyboard = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || latest.current.panelOpen || document.querySelector('.menu[data-open], .cast-dialog, .episode-sheet, .line-sheet')) return
       const target = event.target as HTMLElement
-      if (event.key !== 'Escape' && target.closest('.danmu-pop')) return
+      if (event.key !== 'Escape' && target.closest('.danmu-pop, .player__info-pop')) return
       const onSlider = Boolean(target.closest('.slider'))
-      if (!onSlider && target.matches('input,textarea,[contenteditable=true]') && !(event.key === 'Escape' && latest.current.danmuOpen)) return
+      if (!onSlider && target.matches('input,textarea,[contenteditable=true]') && !(event.key === 'Escape' && (latest.current.danmuOpen || latest.current.mediaInfoOpen))) return
       const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
       if (key !== 'Escape' && (dlnaActive.current || dlnaConnecting.current || (latest.current.casting && ![' ', 'k', 'ArrowLeft', 'ArrowRight'].includes(key)))) return
       if (key === ' ' && target.closest('button,a')) return
-      if (event.repeat && [' ', 'k', 'm', 'd', 'f', 'n', 'Escape'].includes(key)) {
+      if (event.repeat && [' ', 'k', 'm', 'd', 'f', 'i', 'n', 'Escape'].includes(key)) {
         event.preventDefault()
         return
       }
@@ -805,9 +901,16 @@ function PlayerMedia({
       } else if (key === 'ArrowUp' || key === 'ArrowDown') actions.setVolume((latest.current.muted ? 0 : latest.current.volume) + (key === 'ArrowUp' ? VOLUME_STEP : -VOLUME_STEP), true)
       else if (key === 'm') actions.mute()
       else if (key === 'd') actions.toggleDanmu()
+      else if (key === 'i') actions.toggleMediaInfo()
       else if (key === 'f') actions.toggleFullscreen()
       else if (key === 'n') actions.next()
       else if (key === 'Escape') {
+        if (latest.current.mediaInfoOpen) {
+          setMediaInfoOpen(false)
+          playerRoot?.querySelector<HTMLButtonElement>('.player__info-btn')?.focus({ preventScroll: true })
+          event.preventDefault()
+          return
+        }
         if (latest.current.danmuOpen) {
           setDanmuOpen(false)
           playerRoot?.querySelector<HTMLButtonElement>('.player__danmu-cfg')?.focus({ preventScroll: true })
@@ -1609,6 +1712,7 @@ function PlayerMedia({
     </form>
   </div> : null
   const appHost = embedded ? ((root.current?.closest('.app') as HTMLElement | null) ?? document.body) : null
+  const defaultLine = state.settings.defaultLine || undefined
   const lineItems = lines?.list.map(entry => ({ value: entry.key, label: entry.name })) ?? []
   const currentLine = lines?.list.find(entry => entry.key === lines.current)
   const autoLabel = currentLine && !lines?.manual ? extra.automaticLine + ' · ' + currentLine.name : extra.automaticLine
@@ -1635,7 +1739,18 @@ function PlayerMedia({
     ? <MobilePlayerPicker label={extra.line} value={lineValue} items={lineItems}
       onChange={changeLine} onOpenChange={onPickerOpenChange}>{extra.line}</MobilePlayerPicker>
     : <SelectMenu className="btn btn--ghost" label={extra.line} side="top" portalContainer={appHost}
-      value={lineValue} items={lineItems} onChange={changeLine}>{extra.line}</SelectMenu>) : null
+      value={lineValue} items={lineItems} onChange={changeLine} separatorAfter={AUTO_LINE}
+      itemAction={entry => entry.value === AUTO_LINE ? undefined : {
+        label: entry.value === defaultLine ? extra.cancelDefault : extra.setAsDefault,
+        active: entry.value === defaultLine,
+        onClick: () => setDefaultLine(entry.value === defaultLine ? undefined : entry.value),
+      }}
+      footer={lineValue !== AUTO_LINE && lineValue !== defaultLine
+        ? <SelectMenuFooterAction label={extra.setAsDefault} onClick={() => setDefaultLine(lineValue)} />
+        : defaultLine
+          ? <SelectMenuFooterAction label={extra.cancelDefault} onClick={() => setDefaultLine()} />
+          : <SelectMenuFooterAction label={extra.setAsDefault} disabled onClick={() => {}} />}
+      >{extra.line}</SelectMenu>) : null
   const pictureButtonLabel = videoZoom > MIN_VIDEO_ZOOM
     ? `${Math.round(videoZoom * 100)}%`
     : videoFitMode === 'contain' ? extra.pictureSize : videoFitMode === 'cover' ? extra.pictureCover : extra.pictureFill
@@ -1650,6 +1765,26 @@ function PlayerMedia({
       : gestures.zooming.snapped === 'cover' ? extra.pictureFilled
         : fmt(extra.pictureZoomLabel, { percent: Math.round(gestures.zooming.scale * 100) })
     : undefined
+  const mediaInfoRows: [string, string][] = []
+  if (mediaInfo?.width && mediaInfo?.height) mediaInfoRows.push([extra.mediaInfoResolution, `${mediaInfo.width} × ${mediaInfo.height}`])
+  if (mediaInfo?.videoCodec) mediaInfoRows.push([extra.mediaInfoVideoCodec, mediaInfo.videoCodec])
+  if (mediaInfo?.audioCodec) mediaInfoRows.push([extra.mediaInfoAudioCodec, mediaInfo.audioCodec])
+  if (mediaInfo?.bitrate) mediaInfoRows.push([extra.mediaInfoBitrate, formatBitrate(mediaInfo.bitrate) + (mediaInfo.estimated ? ` (${extra.mediaInfoEstimated})` : '')])
+  if (mediaInfo?.bandwidth) mediaInfoRows.push([extra.mediaInfoBandwidth, formatBitrate(mediaInfo.bandwidth)])
+  if (mediaInfo?.fps) mediaInfoRows.push([extra.mediaInfoFrameRate, `${mediaInfo.fps.toFixed(1)} fps`])
+  if (mediaInfo?.droppedFrames !== undefined) mediaInfoRows.push([extra.mediaInfoDropped, String(mediaInfo.droppedFrames)])
+  const infoQuality = currentQuality ?? (mediaInfo?.width && mediaInfo?.height ? resolutionQuality(mediaInfo.width, mediaInfo.height) : undefined)
+  mediaInfoRows.push([extra.mediaInfoQuality, infoQuality ?? extra.mediaInfoUnknown])
+  mediaInfoRows.push([extra.mediaInfoFormat, currentMedia?.format?.toUpperCase() ?? extra.mediaInfoUnknown])
+  mediaInfoRows.push([extra.mediaInfoLine, lines?.list.find(entry => entry.key === lineValue)?.name ?? extra.mediaInfoUnknown])
+  const mediaInfoPanel = mediaInfoOpen && <div className="player__info-pop" role="dialog" aria-label={extra.mediaInfo}>
+    <div className="player__info-head">
+      <span className="player__info-title">{extra.mediaInfo}</span>
+    </div>
+    <div className="player__info-grid">
+      {mediaInfoRows.map(([label, value]) => <div className="player__info-row" key={label}><span className="player__info-label">{label}</span><span className="player__info-value">{value}</span></div>)}
+    </div>
+  </div>
   const shade = <div className="player__shade" />
   const showingSourceNotice = sourceNotice === noticeKey && !error && !casting
   const mobileError = mobile && Boolean(error)
@@ -1777,6 +1912,11 @@ function PlayerMedia({
           {qualityPicker}
           {linePicker}
         </div>}
+        <div className="player__info-wrap">
+          <IconButton name="info" className={`player__info-btn${mediaInfoOpen ? ' player__info-btn--on' : ''}`}
+            label={extra.mediaInfo} shortcut="I" onClick={toggleMediaInfo} side="top" />
+          {mediaInfoPanel}
+        </div>
         <div className="player__danmu-wrap">
           <IconButton name="subtitles" className={`player__danmu-btn${danmuEnabled ? ' player__danmu-btn--on' : ''}`} label={danmuEnabled ? extra.danmuDisable : extra.danmuEnable} shortcut="D" onClick={toggleDanmu} side="top" />
           <button type="button" className="btn btn--ghost player__danmu-cfg" aria-label={extra.danmuSettings} aria-expanded={danmuOpen} onClick={() => setDanmuOpen(v => !v)}>{extra.danmu}</button>

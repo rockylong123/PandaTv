@@ -119,6 +119,8 @@ interface ServiceOptions {
   health?: SourceHealthStore
   routes?: PlaybackRouteSource
   spiders?: LocalSpiders
+  /** Viewer's global default playback line, used when the work has no explicit choice. */
+  defaultLine?: () => string | undefined
 }
 
 const COUNTER = /^(?:第)?\d{1,4}(?:集|期|话|回)?$|^(?:EP|E)\d+$/i
@@ -464,7 +466,7 @@ export class PlaybackService {
   }
 
   confirmPlayback(work: string, episode: number, line: string, episodeKey?: string) {
-    if (this.preferred.has(work) || this.selectedLines.get(work + ':' + (episodeKey ?? episode)) !== line || this.confirmedLines.get(work) === line) return
+    if (this.options.defaultLine?.() || this.preferred.has(work) || this.selectedLines.get(work + ':' + (episodeKey ?? episode)) !== line || this.confirmedLines.get(work) === line) return
     if (this.confirmedLines.size >= 256) this.confirmedLines.delete(this.confirmedLines.keys().next().value!)
     this.confirmedLines.set(work, line)
     // Discard any prefetch that picked a different line before the first decoded frame.
@@ -553,7 +555,7 @@ export class PlaybackService {
     const back = (key: string) => Number((this.behind.get(this.behindKey(item.id, key)) ?? 0) > Date.now())
     const winner = this.winners.get(item.id)
     const single = hints.single ?? item.type === 'movie'
-    const asked = options.automatic ? undefined : from ?? this.preferred.get(item.id)
+    const asked = options.automatic ? undefined : from ?? this.preferred.get(item.id) ?? this.options.defaultLine?.()
     const keep = asked || options.automatic || options.userRetry ? undefined
       : retryFailure && options.failedCandidates ? this.selectedLines.get(selectionKey) : this.confirmedLines.get(item.id)
     const result = await this.candidates(item, hints, pool)
