@@ -8,6 +8,7 @@
 | --- | --- |
 | 编写 DRPY 规则、上传 JS 文件、用手机扫码管理电视线路 | [DRPY 线路指南](drpy-source-guide.md) |
 | 更新内置线路 | [DRPY 清单](../resources/drpy/official-routes.json) · [第三方片源清单](../resources/play-sources.json) |
+| 选择测试范围、配置设备、复现失败和清理产物 | [测试指南](testing.md) |
 | 排查起播慢、卡顿或换线失败 | [播放观测与校准](playback-calibration.md) |
 | 获取构建产物、配置签名或发布版本 | [CI 与发布](ci-release.md) |
 
@@ -17,6 +18,7 @@
 
 | 日期 | 报告 | 范围 |
 | --- | --- | --- |
+| 2026-12-28 | [跨端质量审计与修复](reports/2026-12-28-quality-audit.md) | 直播与回放、平板布局和封面截图、播放恢复、历史与收藏、选集、真机帧时间和跨端回归 |
 | 2026-12-18 | [网盘、播放线路与集数](reports/2026-12-18-playback-cloud.md) | Android 真机播放、未登录时的线路过滤、全屏切换 |
 | 2026-12-16 | [v1.2.13 分支本地验收](reports/2026-12-16-release-audit.md) | TV 画面与弹幕、旧版 WebView、桌面安装包 |
 | 2026-12-10 | [TVBox 兼容性](reports/2026-12-10-tvbox-compatibility.md) | 三组公开配置、插件兼容范围、v1.2.8 发布校验 |

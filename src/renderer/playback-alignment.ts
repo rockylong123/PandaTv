@@ -5,6 +5,7 @@ import type { ResolvedAlignmentConfig } from '../shared/rules/config'
 import type { AlignmentResult, FrameSample, ScoredSample } from '../shared/rules/types'
 import { abortReason, checkAbort } from './abort'
 import { beginPlaybackMetric } from '../shared/playback-metrics'
+import FrameReader from './frame-reader.worker?worker&inline'
 
 function luminance(pixels: Uint8ClampedArray, i: number): number {
   return pixels[i]! * 0.299 + pixels[i + 1]! * 0.587 + pixels[i + 2]! * 0.114
@@ -55,6 +56,59 @@ export function videoFrameSample(video: HTMLVideoElement, unavailable?: (reason:
   }
 }
 
+/** One reader per player. A paused alignment probe and the playing video can
+ * both submit frames, and the worker returns them in the same order. */
+export function createVideoSampler() {
+  let worker: Worker | undefined
+  let disabled = typeof VideoFrame === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof Worker === 'undefined'
+  const pending: Array<(pixels?: Uint8ClampedArray) => void> = []
+  const dispose = () => {
+    worker?.terminate()
+    worker = undefined
+    for (const finish of pending.splice(0)) finish()
+  }
+  const disable = () => { disabled = true; dispose() }
+  const sample = async (video: HTMLVideoElement, unavailable?: (reason: string) => void): Promise<FrameSample> => {
+    if (disabled || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) {
+      return videoFrameSample(video, unavailable)
+    }
+    const position = video.currentTime
+    const source = video.currentSrc
+    let frame: VideoFrame | undefined
+    try {
+      if (!worker) {
+        worker = new FrameReader()
+        worker.onmessage = event => {
+          if (event.data) pending.shift()?.(event.data)
+          else disable()
+        }
+        worker.onerror = worker.onmessageerror = disable
+      }
+      frame = new VideoFrame(video)
+      worker.postMessage(frame, [frame])
+    } catch {
+      frame?.close()
+      if (frame || !worker) disable()
+      return videoFrameSample(video, unavailable)
+    }
+    const pixels = await new Promise<Uint8ClampedArray | undefined>(resolve => {
+      const timeout = setTimeout(disable, 1500)
+      pending.push(data => { clearTimeout(timeout); resolve(data) })
+    })
+    if (!pixels) {
+      // A paused probe can still use the legacy path. Never associate a later
+      // picture with this position or read from a player that was disposed.
+      if (disabled && video.currentSrc === source && video.currentTime === position) return videoFrameSample(video, unavailable)
+      unavailable?.('canvas-unavailable')
+      return { valid: false, hash: '' }
+    }
+    const result = frameSample(pixels)
+    if (!result.valid) unavailable?.('empty-frame')
+    return result
+  }
+  return { sample, dispose }
+}
+
 function waitForMedia(video: HTMLVideoElement, name: 'loadedmetadata' | 'loadeddata' | 'seeked', signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     checkAbort(signal)
@@ -97,9 +151,6 @@ export function manualSwitchOffset(
 }
 
 function waitForDecodedFrame(video: HTMLVideoElement, signal: AbortSignal): Promise<void> {
-  if (!video.requestVideoFrameCallback) {
-    return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-  }
   return new Promise((resolve, reject) => {
     checkAbort(signal)
     const stop = () => { video.cancelVideoFrameCallback(handle); signal.removeEventListener('abort', stop); reject(abortReason(signal)) }
@@ -112,6 +163,7 @@ function waitForDecodedFrame(video: HTMLVideoElement, signal: AbortSignal): Prom
 export async function scorePlaybackOffsets(
   playback: Playback, position: number, offsets: readonly number[], reference: FrameSample,
   budgetMs: number, prepareBudgetMs: number, parent?: AbortSignal, preferNativeHls = false, stopSimilarity?: number,
+  readFrame: ReturnType<typeof createVideoSampler>['sample'] | typeof videoFrameSample = videoFrameSample,
 ): Promise<{ samples: ScoredSample[]; elapsedMs: number; decodedDuration?: number }> {
   if (!offsets.length || budgetMs <= 0) return { samples: [], elapsedMs: 0 }
   if (parent) checkAbort(parent)
@@ -159,15 +211,29 @@ export async function scorePlaybackOffsets(
     if (video.readyState < HTMLMediaElement.HAVE_METADATA) await waitForMedia(video, 'loadedmetadata', signal)
     video.style.width = video.videoWidth + 'px'
     video.style.height = video.videoHeight + 'px'
+    // A native WebKit probe is a second, muted video. Seeking it at metadata
+    // can stall both seeked and requestVideoFrameCallback, especially on iPhone.
+    if (preferNativeHls && video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+      const firstFrame = waitForMedia(video, 'loadeddata', signal)
+      const decode = setTimeout(() => { void video.play().catch(() => {}) }, 600)
+      try { await firstFrame } finally { clearTimeout(decode); video.pause() }
+    }
+    const seekFrame = async (target: number) => {
+      // On iOS a paused, transparent probe need not receive a presentation
+      // callback. Read the decoded image after seeked and a compositing turn.
+      const decoded = !preferNativeHls && typeof video.requestVideoFrameCallback === 'function'
+        ? waitForDecodedFrame(video, signal) : undefined
+      const seeked = waitForMedia(video, 'seeked', signal)
+      video.currentTime = target
+      if (decoded) await Promise.all([seeked, decoded])
+      else {
+        await seeked
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+      }
+    }
     const initialTarget = offsets.map(offset => position + offset).find(target => target >= 0 && target < video.duration)
     if (initialTarget !== undefined && Math.abs(video.currentTime - initialTarget) > 0.001) {
-      // Decode the target while paused. Starting playback here advances the clock,
-      // and WebKit may never report another frame for the short seek back to it.
-      const decoded = typeof video.requestVideoFrameCallback === 'function' ? waitForDecodedFrame(video, signal) : undefined
-      const seeked = waitForMedia(video, 'seeked', signal)
-      video.currentTime = initialTarget
-      if (decoded) await Promise.all([seeked, decoded])
-      else { await seeked; await waitForDecodedFrame(video, signal) }
+      await seekFrame(initialTarget)
     } else if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
       await waitForMedia(video, 'loadeddata', signal)
     }
@@ -182,17 +248,9 @@ export async function scorePlaybackOffsets(
       const duration = Number.isFinite(video.duration) ? video.duration : playback.duration ?? Infinity
       const target = position + offsetSeconds
       if (target < 0 || target >= duration) return undefined
-      if (Math.abs(video.currentTime - target) > 0.001) {
-        // A paused seek can present its only frame before seeked fires. Register
-        // the frame callback first, and keep the clock paused at the sample target.
-        const decoded = typeof video.requestVideoFrameCallback === 'function' ? waitForDecodedFrame(video, signal) : undefined
-        const seeked = waitForMedia(video, 'seeked', signal)
-        video.currentTime = target
-        if (decoded) await Promise.all([seeked, decoded])
-        else { await seeked; await waitForDecodedFrame(video, signal) }
-      }
+      if (Math.abs(video.currentTime - target) > 0.001) await seekFrame(target)
       checkAbort(signal)
-      return videoFrameSample(video, reason => { unavailableReason = reason })
+      return readFrame(video, reason => { unavailableReason = reason })
     }
     for (const offsetSeconds of offsets) {
       const frame = await capture(offsetSeconds)

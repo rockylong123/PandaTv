@@ -72,6 +72,9 @@ data class MediaItem(
     val people: List<Credit>? = null,
     val episodeNumbers: List<Int>? = null,
     val episodeKeys: List<String>? = null,
+    val hideFromRecommendations: Boolean = false,
+    val catalogueFallback: Boolean = false,
+    val danmuTitles: List<String>? = null,
 ) {
     fun episodeKey(number: Int): String? = episodeKeys?.getOrNull(number - 1)
 }
@@ -156,6 +159,10 @@ data class Playback(
     val drpy: Boolean = false,
 )
 
+data class CatalogueIdentity(
+    val title: String, val year: Int, val catalogueFallback: Boolean = false, val hideFromRecommendations: Boolean = false,
+)
+
 data class HistoryEntry(
     val id: String,
     val episode: Int,
@@ -163,7 +170,16 @@ data class HistoryEntry(
     val duration: Double,
     val at: Long,
     val episodeKey: String? = null,
+    val catalogue: CatalogueIdentity? = null,
 )
+
+enum class FullscreenClock(val wire: String, val label: String) {
+    CONTROLS("controls", "跟随控件"),
+    ALWAYS("always", "常驻显示"),
+    OFF("off", "关闭");
+
+    fun next(): FullscreenClock = entries[(ordinal + 1) % entries.size]
+}
 
 enum class TvFontSize(val wire: String, val percent: Int) {
     STANDARD("standard", 100),
@@ -187,6 +203,8 @@ data class Settings(
     val fontSize: TvFontSize = TvFontSize.STANDARD,
     val liveRenderMode: LiveRenderMode = LiveRenderMode.SURFACE_VIEW,
     val homeDomestic: Boolean = false,
+    val lanHistory: Boolean = false,
+    val fullscreenClock: FullscreenClock = FullscreenClock.CONTROLS,
 )
 
 data class UserState(
@@ -194,15 +212,22 @@ data class UserState(
     val history: List<HistoryEntry>,
     val searches: List<String>,
     val settings: Settings,
-)
+    val favoriteListings: Map<String, CatalogueIdentity> = emptyMap(),
+) {
+    fun savedListing(id: String) = favoriteListings[id] ?: history.firstOrNull { it.id == id }?.catalogue
+}
 
 data class Availability(
     val episodes: Int? = null,
     val episodeTitles: List<String>? = null,
     val episodeNumbers: List<Int>? = null,
     val episodeKeys: List<String>? = null,
+    val danmuTitles: List<String>? = null,
 ) {
-    fun applyTo(item: MediaItem) = item.copy(episodes = episodes, episodeTitles = episodeTitles, episodeNumbers = episodeNumbers, episodeKeys = episodeKeys)
+    fun applyTo(item: MediaItem) = item.copy(
+        episodes = episodes, episodeTitles = episodeTitles, episodeNumbers = episodeNumbers,
+        episodeKeys = episodeKeys, danmuTitles = danmuTitles,
+    )
 }
 
 data class SourceOption(
@@ -217,11 +242,13 @@ data class PlaySources(
 )
 
 sealed class StateAction {
-    data class ToggleFavorite(val id: String) : StateAction()
+    data class ToggleFavorite(val id: String, val catalogue: CatalogueIdentity? = null) : StateAction()
     data class RemoveFavorite(val id: String) : StateAction()
+    data class RestoreFavoriteListings(val listings: Map<String, CatalogueIdentity>) : StateAction()
     data class RecordHistory(val entry: HistoryEntry) : StateAction()
     data class RemoveHistory(val id: String) : StateAction()
     object ClearHistory : StateAction()
+    data class MergeHistory(val entries: List<HistoryEntry>) : StateAction()
     data class AddSearch(val query: String) : StateAction()
     object ClearSearches : StateAction()
     data class UpdateSettings(
@@ -234,6 +261,8 @@ sealed class StateAction {
         val fontSize: TvFontSize? = null,
         val liveRenderMode: LiveRenderMode? = null,
         val homeDomestic: Boolean? = null,
+        val lanHistory: Boolean? = null,
+        val fullscreenClock: FullscreenClock? = null,
     ) : StateAction()
 }
 

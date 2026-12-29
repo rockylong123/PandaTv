@@ -2,6 +2,7 @@ package app.panda.mobile
 
 import app.panda.tv.net.TlsCompat
 import app.panda.tv.net.PublicNetwork
+import app.panda.tv.model.Base64Codec
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -53,12 +54,20 @@ class LocalProxyServer(
     private val updater: MobileUpdater? = null,
     private val onInstallApk: ((File) -> String)? = null,
     private val context: android.content.Context? = null,
+    private val rotatePlayerInPage: Boolean = false,
+    private val animatePlayerRotation: Boolean = false,
+    private val tablet: Boolean = false,
 ) {
     private val tvBox by lazy { context?.let { app.panda.tv.tvbox.TvBoxNativeHost(it, { port }, onCloudLogin = { scope, provider, specs ->
         onNativeAction?.invoke(NativeAction("cloud-login", gson.toJsonTree(mapOf("scope" to scope, "provider" to provider.id,
             "specs" to specs.map { mapOf("url" to it.url, "md5" to it.md5) })).asJsonObject))
     }) } }
     internal var casting: MobileCasting? = null
+    private val historySync = context?.let { appContext ->
+        MobileHistorySync(appContext) { id ->
+            onNativeAction?.invoke(NativeAction("history-transfer", JsonObject().apply { addProperty("id", id) }))
+        }
+    }
     private val gson = Gson()
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -154,6 +163,7 @@ class LocalProxyServer(
     }
 
     fun stop() {
+        historySync?.stop()
         casting?.close()
         tvBox?.close()
         running.set(false)
@@ -200,6 +210,13 @@ class LocalProxyServer(
 
             when {
                 req.path == "/__panda/config.json" && req.method == "GET" -> handleConfig(output)
+                req.path == "/__panda/history-sync" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    val result = runCatching {
+                        checkNotNull(historySync).request(gson.fromJson(String(req.body, Charsets.UTF_8), JsonObject::class.java))
+                    }
+                    writeJson(output, if (result.isSuccess) 200 else 503, result.getOrNull() ?: JsonObject())
+                }
                 req.path.startsWith("/__panda/spider/media/") && req.method == "GET" -> {
                     try {
                         val host = tvBox ?: error("TVBox 原生服务不可用")
@@ -390,6 +407,9 @@ class LocalProxyServer(
         val obj = JsonObject().apply {
             addProperty("token", sessionKey)
             addProperty("platform", "android")
+            addProperty("tablet", tablet)
+            addProperty("rotatePlayerInPage", rotatePlayerInPage)
+            addProperty("animatePlayerRotation", animatePlayerRotation)
             addProperty("version", appVersion)
             addProperty("arch", arch)
             addProperty("origin", origin)
@@ -663,12 +683,14 @@ class LocalProxyServer(
     private fun handleSegmentProxy(req: HttpReq, output: OutputStream, onMedia: (() -> Unit)? = null, castMime: String? = null) {
         val rawUrl = req.query["u"]?.let { decodeBase64Url(it) } ?: ""
         val publicOnly = req.query["public"] == "1"
-        if (!isHttpUrl(rawUrl)) {
+        val live = publicOnly && req.query["live"] == "1"
+        val mediaUrl = rawUrl.toHttpUrlOrNull()
+        if (mediaUrl == null || !isHttpUrl(rawUrl)) {
             writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid segment URL".toByteArray())
             return
         }
         val reqBuilder = Request.Builder()
-            .url(rawUrl)
+            .url(if (live) liveReloadUrl(mediaUrl, req.query) else mediaUrl)
             .header(
                 "User-Agent",
                 "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
@@ -689,7 +711,7 @@ class LocalProxyServer(
             val text = value.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString.orEmpty()
             if (isPlaybackHeader(key, text)) reqBuilder.header(key, text)
         }
-        req.headers["range"]?.let { range ->
+        if (!live) req.headers["range"]?.let { range ->
             reqBuilder.header("Range", range)
         }
         if (req.method == "HEAD") reqBuilder.head()
@@ -698,6 +720,17 @@ class LocalProxyServer(
             val request = reqBuilder.build()
             val response = if (publicOnly) openPublic(request) else httpClient.newCall(request).execute()
             response.use { resp ->
+                if (live) {
+                    val source = resp.body?.source() ?: throw IOException("Missing live manifest")
+                    if (!resp.isSuccessful || source.request(MAX_ROUTE_BYTES + 1L)) throw IOException("Invalid live manifest")
+                    val suffix = listOf("a", "r").joinToString("") { key ->
+                        req.query[key]?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]{1,1500}")) }?.let { "&$key=$it" } ?: ""
+                    }
+                    val text = rewriteLive(source.readUtf8(), resp.request.url, "$origin/__panda/seg/$sessionKey?public=1$suffix")
+                    val headers = corsHeaders() + mapOf("Content-Type" to "application/vnd.apple.mpegurl", "Cache-Control" to "no-store")
+                    writeResponse(output, 200, headers, text.toByteArray())
+                    return
+                }
                 if (publicOnly && (resp.code in 300..399 || resp.header("Content-Type").orEmpty().contains("mpegurl", ignoreCase = true))) {
                     throw IOException("Invalid media response")
                 }
@@ -1037,6 +1070,57 @@ class LocalProxyServer(
             }
         } catch (_: Exception) {
             null
+        }
+
+        // Keep the CDN's encoded query intact. The local proxy's other parameters stay local.
+        internal fun liveReloadUrl(url: HttpUrl, query: Map<String, String>): HttpUrl {
+            fun number(name: String) = query[name]?.takeIf { value ->
+                value.length in 1..20 && value.all { it in '0'..'9' }
+            }?.toULongOrNull()
+            val msn = number("_HLS_msn")
+            val skip = query["_HLS_skip"]?.takeIf { it == "YES" || it == "v2" }
+            if (msn == null && skip == null) return url
+            val builder = url.newBuilder()
+                .removeAllQueryParameters("_HLS_msn")
+                .removeAllQueryParameters("_HLS_part")
+                .removeAllQueryParameters("_HLS_skip")
+            if (msn != null) {
+                builder.addQueryParameter("_HLS_msn", msn.toString())
+                number("_HLS_part")?.let { builder.addQueryParameter("_HLS_part", it.toString()) }
+            }
+            if (skip != null) builder.addQueryParameter("_HLS_skip", skip)
+            return builder.build()
+        }
+
+        // Live manifests must be refetched on every reload. Only variants and renditions
+        // recurse here. Keys, maps and media use the existing streaming proxy.
+        internal fun rewriteLive(body: String, base: HttpUrl, prefix: String): String {
+            val text = body.trimStart('\uFEFF', ' ', '\r', '\n')
+            if (!text.startsWith("#EXTM3U")) throw IOException("Not HLS")
+            var variant = false
+            var remaining = 8 * 1024 * 1024
+            val uri = Regex("URI=\"([^\"]+)\"")
+            fun wrap(raw: String, manifest: Boolean): String {
+                val url = base.resolve(raw) ?: throw IOException("Invalid HLS reference")
+                val encoded = Base64Codec.encodeUrl(url.toString().toByteArray())
+                remaining -= prefix.length + encoded.length + 16
+                if (remaining < 0) throw IOException("Live manifest too large")
+                return prefix + (if (manifest) "&live=1" else "") + "&u=" + encoded
+            }
+            return text.lineSequence().joinToString("\n") { row ->
+                val line = row.trim()
+                when {
+                    line.isEmpty() -> ""
+                    !line.startsWith('#') -> wrap(line, variant).also { variant = false }
+                    !line.startsWith("#EXT") -> ""
+                    else -> {
+                        if (line.startsWith("#EXT-X-STREAM-INF:")) variant = true
+                        val manifest = line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF:") ||
+                            line.startsWith("#EXT-X-RENDITION-REPORT:")
+                        uri.replace(line) { "URI=\"" + wrap(it.groupValues[1], manifest) + "\"" }
+                    }
+                }
+            }
         }
 
         fun decodeBase64Url(input: String): String? {

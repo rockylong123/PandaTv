@@ -7,8 +7,11 @@ import { extra } from '../src/copy.extra'
 const outDir = join(process.cwd(), '.tmp', 'line-menu-check')
 let desktop: Awaited<ReturnType<typeof fixtureDesktop>>
 
-test.beforeEach(async () => { desktop = await fixtureDesktop('line-menu') })
-test.afterEach(async () => { await desktop?.close() })
+test.beforeEach(async ({}, info) => { desktop = await fixtureDesktop(info) })
+test.afterEach(async ({}, info) => {
+  if (desktop?.info !== info) return
+  await desktop.close(info.status === info.expectedStatus)
+})
 
 async function openLineMenu(page: Page) {
   const trigger = page.locator('.player__bottom button').filter({ hasText: extra.line }).last()

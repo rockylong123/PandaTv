@@ -85,7 +85,83 @@ afterEach(async () => {
   for (const dir of healthDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
+describe('desktop live manifest reloads', () => {
+  it('forwards only valid delivery directives without changing signed URLs or other capabilities', async () => {
+    const proxy = new MediaProxy()
+    await proxy.start(); proxies.push(proxy)
+    const source = rules(['a']).sources[0]!
+    const base = 'https://media.example.org/channel?name=tv%2B1&sig=a%2fb%3D+~&name=2'
+    const parent = proxy.registerMedia('https://media.example.org/master', source, { live: 'manifest' })
+    const original = base + '&_HLS_msn=1&_HLS_part=9&_HLS_skip=v2'
+    const upstream: string[] = []
+    transport.openPublic.mockImplementation(async raw => {
+      upstream.push(String(raw))
+      const playlist = upstream.length === 1 ? '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n' + original
+        : '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment.ts'
+      return response(String(raw), Buffer.from(playlist), 'text/plain')
+    })
+    const child = (await (await fetch(parent)).text()).split('\n').at(-1)!
+    const reload = await fetch(child + '?other=1&_HLS_msn=42&_HLS_part=0&_HLS_skip=v2')
+    expect(reload.status).toBe(200)
+    expect(upstream.at(-1)).toBe(base + '&_HLS_msn=42&_HLS_part=0&_HLS_skip=v2')
+    const segment = (await reload.text()).split('\n').at(-1)!
+    for (const [query, expected] of [
+      ['?_HLS_msn=43&_HLS_skip=YES', base + '&_HLS_msn=43&_HLS_skip=YES'],
+      ['?_HLS_skip=YES', base + '&_HLS_skip=YES'],
+      ['?_HLS_part=1', original],
+      ['?_HLS_msn=1%26other%3D2&_HLS_skip=no', original],
+      ['?_HLS_msn=18446744073709551616&_HLS_part=-1', original],
+      ['', original],
+    ]) {
+      expect((await fetch(child + query)).status).toBe(200)
+      expect(upstream.at(-1)).toBe(expected)
+    }
+    for (const url of [segment, proxy.registerMedia(base, source), proxy.registerMedia(base, source, { live: 'media' })]) {
+      expect((await fetch(url + '?_HLS_msn=1')).status).toBe(404)
+    }
+    expect(upstream).toHaveLength(8)
+  })
+})
+
 describe('source admission and selection ownership', () => {
+  it('keeps the actual variety issue for danmu when the episode grid mixes counters and parts', async () => {
+    const labels = ['第1期', '第2期上', '第2期下', '第3期']
+    transport.getText.mockImplementation(async (raw: string) => ({
+      url: new URL(raw), text: JSON.stringify({ list: [{
+        vod_id: 1, vod_name: serial.title, type_name: '综艺', vod_douban_id: 42, vod_year: 2023, vod_play_from: 'mp4',
+        vod_play_url: labels.map((label, i) => label + '$https://media.example.org/' + i + '.mp4').join('#'),
+      }], pagecount: 1 }),
+    }))
+    const client = await service(['a'])
+    const catalogue = await client.availability({ ...serial, type: 'variety' })
+    expect(catalogue.episodeTitles).toBeUndefined()
+    expect(catalogue.danmuTitles).toEqual(labels)
+  })
+
+  it('plays unique numbered episodes past a short reference line even with a special and a conflicting release year', async () => {
+    transport.getText.mockImplementation(async (raw: string) => {
+      const url = new URL(raw)
+      const source = url.hostname.split('.')[0]
+      const labels = source === 'a' ? ['第1集'] : ['第1集', '番外', '第2集', '第3集完结']
+      if (source === 'c') labels.push('EP02')
+      const row = {
+        vod_id: 1, vod_name: serial.title, type_name: '电视剧', vod_douban_id: 42,
+        vod_year: source === 'b' ? 2025 : 2023, vod_play_from: 'mp4',
+        vod_play_url: labels.map((label, i) => label + '$https://' + source + '.media.example.org/' + i + '.mp4').join('#'),
+      }
+      return { url, text: JSON.stringify({ list: [row], pagecount: 1 }) }
+    })
+    transport.openPublic.mockImplementation(async url => response(url))
+    const client = await service()
+    expect(await client.availability(serial)).toEqual({ episodes: 3 })
+    expect((await client.sources(serial, 1)).list.map(entry => entry.key)).toEqual(['a', 'b', 'c'])
+    expect((await client.sources(serial, 2)).list.map(entry => entry.key)).toEqual(['b'])
+    expect((await client.resolve(serial, 2)).sourceKey).toBe('b')
+    expect(String(transport.openPublic.mock.calls[0][0])).toBe('https://b.media.example.org/2.mp4')
+    expect((await client.sources(serial, 3)).list.map(entry => entry.key)).toEqual(['b', 'c'])
+    await expect(client.sources(serial, 4)).rejects.toThrow(extra.noEpisode)
+  })
+
   it('refreshes a confirmed empty catalogue for an immediate player retry', async () => {
     const client = await service(['a'])
     transport.getText.mockResolvedValue({ text: JSON.stringify({ list: [], pagecount: 1 }) })
@@ -94,6 +170,21 @@ describe('source admission and selection ownership', () => {
     transport.openPublic.mockImplementation(async url => response(url))
     await expect(client.resolve(movie, 1, undefined, true, {}, undefined, undefined, true, { userRetry: true }))
       .resolves.toMatchObject({ sourceKey: 'a' })
+  })
+
+  it('keeps the official HTTP 403 when default catalogues are empty and retries after recovery', async () => {
+    const routes = new DrpyRoutes({ read: () => null, write: () => {} }, async () => { throw Error('Unexpected import') })
+    const run = vi.fn(async () => { throw Error('站点请求失败（HTTP 403）') })
+    transport.getText.mockResolvedValue({ text: JSON.stringify({ list: [], pagecount: 1 }) })
+    const client = await service(['a'], { routes, spiders: { run }, requeryDelayMs: 1 })
+    await expect(client.availability(serial)).rejects.toThrow(extra.drpyAccessDenied)
+    await expect(client.sources(serial, 2)).rejects.toThrow(extra.drpyAccessDenied)
+    expect(run).toHaveBeenCalledTimes(1)
+    catalogue(serial)
+    transport.openPublic.mockImplementation(async url => response(url))
+    await expect(client.resolve(serial, 2, undefined, true, {}, undefined, undefined, true, { userRetry: true }))
+      .resolves.toMatchObject({ sourceKey: 'a' })
+    expect(String(transport.openPublic.mock.calls[0][0])).toContain('episode-2.mp4')
   })
 
   it('returns one actionable error when the sole uploaded script receives HTTP 403', async () => {
@@ -619,6 +710,86 @@ describe('source admission and selection ownership', () => {
     expect(share).not.toHaveBeenCalled()
   })
 
+  it.each(['truncated body', 'late EOF'])('does not select a superseded first segment with a %s', async mode => {
+    catalogue(movie, 'm3u8')
+    const archive = health()
+    const failed = vi.spyOn(archive, 'recordFailure')
+    const client = await service(['a', 'b'], { firstSegmentGraceMs: 3000, health: archive })
+    const share = vi.spyOn(proxies.at(-1)!, 'share')
+    const original = transport.getText.getMockImplementation()!
+    transport.getText.mockImplementation(async (raw: string | URL) => {
+      const url = new URL(raw)
+      if (url.hostname.includes('.catalog.')) return original(raw)
+      if (url.pathname === '/episode-1.m3u8') return {
+        url, text: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\nmain.m3u8\n',
+      }
+      if (url.hostname.startsWith('b.')) await vi.waitFor(() => expect(share).toHaveBeenCalledOnce())
+      return { url, text: '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nhttps://media.example.org/shared.ts\n#EXT-X-ENDLIST\n' }
+    })
+    transport.openPublic.mockImplementation(async (url: URL) => {
+      const stream = new PassThrough()
+      const length = mode === 'late EOF' && !responses.length ? 256 : 4096
+      Object.assign(stream, { statusCode: 200, headers: { 'content-type': 'video/mp2t', 'content-length': String(length) } })
+      responses.push(stream)
+      stream.write(Buffer.alloc(256, 1))
+      return { url, response: stream }
+    })
+    const pending = client.resolve(movie, 1)
+    await vi.waitFor(() => expect(share).toHaveBeenCalledTimes(2))
+    expect(transport.openPublic.mock.calls[0]![1].signal.aborted).toBe(true)
+    expect(transport.openPublic.mock.calls[1]![1].signal.aborted).toBe(false)
+    // Simulate bytes or EOF already queued before the abort reached the transport.
+    if (mode === 'late EOF') responses[0]!.end()
+    else responses[0]!.end(Buffer.alloc(256, 1))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    responses[1]!.end(Buffer.alloc(3840, 2))
+    await expect(pending).resolves.toMatchObject({ sourceKey: 'b', format: 'hls' })
+    expect(failed).not.toHaveBeenCalled()
+  })
+
+  it('can stop sampling an oversized first segment without waiting for the rest of the body', async () => {
+    catalogue(movie, 'm3u8')
+    const stream = new PassThrough()
+    responses.push(stream)
+    Object.assign(stream, { statusCode: 200, headers: { 'content-type': 'video/mp2t', 'content-length': String(12 * 1024 * 1024) } })
+    transport.openPublic.mockImplementation(async (url: URL) => ({ url, response: stream }))
+    const client = await service(['a'], { firstSegmentGraceMs: 3000 })
+    const share = vi.spyOn(proxies.at(-1)!, 'share')
+    const pending = client.resolve(movie, 1)
+    stream.write(Buffer.alloc(256, 1))
+    await vi.waitFor(() => expect(share).toHaveBeenCalledOnce())
+    stream.write(Buffer.alloc(8 * 1024 * 1024))
+    await vi.waitFor(() => expect(stream.destroyed).toBe(true))
+    await expect(pending).resolves.toMatchObject({ sourceKey: 'a', format: 'hls' })
+  })
+
+  it('ignores late writes and completion from a superseded or failed segment download', async () => {
+    const proxy = new MediaProxy()
+    await proxy.start(); proxies.push(proxy)
+    const address = new URL('https://media.example.org/video.ts')
+    const target = proxy.registerMedia(address.href, rules(['a']).sources[0]!)
+    const stale = proxy.share(address, 'video/mp2t')
+    stale.write(Buffer.from('stale'))
+    const current = proxy.share(address, 'video/mp2t')
+    current.write(Buffer.from('current'))
+    expect(current.end()).toBe(true)
+    expect(stale.end()).toBe(false)
+    expect(await (await fetch(target)).text()).toBe('current')
+    expect(stale.write(Buffer.from('more'))).toBe('closed')
+    const broken = proxy.share(address, 'video/mp2t')
+    broken.write(Buffer.from('partial'))
+    broken.fail()
+    broken.end()
+    expect(await (await fetch(target)).text()).toBe('current')
+    const truncated = proxy.share(address, 'video/mp2t', 20)
+    truncated.write(Buffer.from('short'))
+    expect(truncated.end()).toBe(false)
+    expect(await (await fetch(target)).text()).toBe('current')
+    const interrupted = proxy.share(address, 'video/mp2t')
+    await proxy.close()
+    expect(interrupted.write(Buffer.from('late'))).toBe('closed')
+  })
+
   it('keeps proxy URLs tied to the filtering rules that registered them across same-version refreshes', async () => {
     const old = rules(['a']), source = old.sources[0]!
     const next = { ...old, sources: [{ ...source, adPaths: ['/ads/block/'] }] }
@@ -633,6 +804,20 @@ describe('source admission and selection ownership', () => {
     expect(proxy.registerMedia(address.href, next.sources[0], { rules: next })).toBe(after)
     expect((await (await fetch(after)).text()).match(/#EXTINF:/g)).toHaveLength(9)
     expect((await (await fetch(before)).text()).match(/#EXTINF:/g)).toHaveLength(10)
+  })
+
+  it('uses the subject ID supplied by an imported JSON catalogue for a conflicting year', async () => {
+    const client = await service([], { routes: await customRoutes() })
+    transport.getText.mockImplementation(async (raw: string | URL) => {
+      const url = new URL(raw)
+      const record = { vod_name: serial.title, vod_year: 2025, vod_douban_id: 42, type_name: '电视剧', vod_play_from: 'mp4' }
+      const list = [{ vod_douban_id: 43 }, { vod_name: serial.title + '第二季' }, { vod_class: '情色' }, {}]
+        .map((change, i) => ({ ...record, ...change, vod_id: i + 1, vod_play_url: '第1集$https://media.example.org/' + i + '.mp4' }))
+      return { url, text: JSON.stringify({ list }) }
+    })
+    transport.openPublic.mockImplementation(async url => response(url))
+    await expect(client.resolve(serial, 1)).resolves.toMatchObject({ builtIn: false })
+    expect(transport.openPublic.mock.calls.map(([url]) => String(url))).toEqual(['https://media.example.org/3.mp4'])
   })
 
   it('preserves a default manifest error when enabled custom catalogues have no match', async () => {

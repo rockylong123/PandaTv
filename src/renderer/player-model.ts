@@ -1,5 +1,11 @@
-import type { HistoryEntry, Playback, Quality } from '../contract/types'
+import type { CatalogueIdentity, HistoryEntry, MediaItem, Playback, Quality } from '../contract/types'
 import { historyRecord } from '../contract/rules'
+
+export function catalogueHint(item: MediaItem): CatalogueIdentity | undefined {
+  if (!item.year || (!item.catalogueFallback && !item.id.startsWith('vod-'))) return
+  return { title: item.title, year: item.year, ...(item.catalogueFallback && { catalogueFallback: true }),
+    ...(item.hideFromRecommendations && { hideFromRecommendations: true }) }
+}
 
 export function playbackHistory(id: string, episode: number, position: number, duration: number, next: number | boolean | undefined, at = Date.now(), keys?: readonly string[]): HistoryEntry | null {
   if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position) || position < 0) return null
@@ -22,6 +28,14 @@ export function playbackBuffer(buffered: TimeRanges, position: number, duration:
     }
   }
   return { ahead: 0, bufferedToEnd: false }
+}
+
+/** Only a suspended player may keep resetting the progress deadline.
+ * A seek can stay pending indefinitely if its range request never completes. */
+export function playbackWatch(video: Pick<HTMLMediaElement, 'paused' | 'ended' | 'seeking'>, started: boolean, stillMs: number, limitMs: number) {
+  if (video.paused || video.ended) return 'idle'
+  if (!video.seeking) return 'sample'
+  return started && stillMs >= limitMs ? 'timeout' : 'seeking'
 }
 
 /** Position when the media actually moved; undefined while it stands still or is seeking. */

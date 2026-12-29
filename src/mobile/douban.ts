@@ -1,17 +1,19 @@
-import type { ChannelFilters, ChannelQuery, HomeFeed, MediaItem, MediaType, Page } from '../contract/types'
+import type { CatalogueIdentity, ChannelFilters, ChannelQuery, HomeFeed, MediaItem, MediaType, Page } from '../contract/types'
 import { t } from '../contract/copy'
 import { SEARCH_QUERY_MAX } from '../contract/constants'
 import { dataCopy } from '../copy.extra'
-import type { Credit, Detail, LibraryPage, PersonInfo, SearchResults } from '../shared/api'
+import type { Detail, LibraryPage, PersonInfo, SearchResults } from '../shared/api'
 import { TitleSearchIndex, initialQuery, searchTopics, suggestedSubjectIds, type InitialsDictionary } from '../shared/title-search'
 import { DataError } from '../main/data/errors'
-import { librarySlice, mergeRecord, optionalRecommendations, readLibrary, readListedSubject, restoreRecord, type CatalogRecord } from '../main/data/catalog'
-import { searchPages, searchResponse, uniqueTitles, type SearchRows } from '../main/data/search'
-import { filmographySearch, personProfile, personWorkPage, suggestedPeople, worksResponse, type FindCredits, type ReadFilmography } from '../main/data/filmography'
+import { detailPeople, librarySlice, mergeRecord, optionalRecommendations, parseSubject, readLibrary, readListedSubject, recommendedItems, restoreRecord, type CatalogRecord } from '../main/data/catalog'
+import { searchPageResponse, searchPages, searchResponse, uniqueTitles, type SearchRows } from '../main/data/search'
+import { filmographySearch, missingMetadata, personProfile, personWorkPage, recoverSeries, suggestedPeople, worksResponse, type FindCredits, type ReadFilmography } from '../main/data/filmography'
 import { hotQueries, loadHotSearches } from '../main/data/hot-search'
 import {
+  isCatalogueId,
   landscapePhoto,
   list,
+  mediaKey,
   normalize,
   personId,
   positive,
@@ -19,7 +21,6 @@ import {
   requiredArray,
   row,
   subjectId,
-  text,
   type DoubanKind,
   type Normalized,
 } from '../main/data/normalize'
@@ -70,9 +71,11 @@ export class MobileDoubanService {
   private homeFlight?: { top: Promise<void>; all: Promise<void>; shown: () => HomeFeed }
   private titleIndexFlight?: Promise<TitleSearchIndex>
   private storeSaveTimer?: ReturnType<typeof setTimeout>
+  private storeSave = Promise.resolve()
+  private pendingHome?: string
   private readonly ready: Promise<void>
 
-  constructor() {
+  constructor(private historyListing?: (id: string) => Promise<CatalogueIdentity | undefined>, private findCredits?: FindCredits) {
     this.ready = this.hydrate()
   }
 
@@ -123,8 +126,17 @@ export class MobileDoubanService {
     if (this.storeSaveTimer) return
     this.storeSaveTimer = setTimeout(() => {
       this.storeSaveTimer = undefined
-      const items = this.store.values().sort((a, b) => b.updatedAt - a.updatedAt)
-      void storageWrite('meta-store', JSON.stringify(items)).catch(() => {})
+      this.storeSave = this.storeSave.then(async () => {
+        const home = this.pendingHome
+        const items = this.store.values().sort((a, b) => b.updatedAt - a.updatedAt)
+        await storageWrite('meta-store', JSON.stringify(items))
+        // A home snapshot references these records by ID. Never publish it
+        // ahead of them, or let a slower previous write replace newer data.
+        if (home && this.pendingHome === home) {
+          await storageWrite('home-v1', home)
+          if (this.pendingHome === home) this.pendingHome = undefined
+        }
+      }).catch(() => { /* Keep the pending index for the next save. */ })
     }, 1500)
   }
 
@@ -204,7 +216,7 @@ export class MobileDoubanService {
 
   getMetadata(id: string): { kind: DoubanKind; totalEpisodes?: number; aliases?: string[] } | undefined {
     try {
-      const rec = this.store.get(`db-${subjectId(id)}`)
+      const rec = this.store.get(mediaKey(id))
       return rec ? { kind: rec.kind, totalEpisodes: rec.totalEpisodes, aliases: rec.aliases } : undefined
     } catch {
       return undefined
@@ -220,13 +232,18 @@ export class MobileDoubanService {
     for (const listener of this.homeListeners) listener(feed)
   }
 
-  private async chartItems(collection: string, count = 10): Promise<MediaItem[]> {
+  private async readChart(collection: string, count: number): Promise<MediaItem[]> {
     const values = await this.fetchJson(
       endpoint(`subject_collection/${collection}/items`, { start: 0, count }),
       LIST_TTL,
       value => requiredArray(value, 'subject_collection_items'),
     )
+    await this.ready
     return this.keep(values.flatMap(value => normalize(value) ?? []))
+  }
+
+  private async chartItems(collection: string, count = 10): Promise<MediaItem[]> {
+    return recommendedItems(await this.readChart(collection, count), this.store)
   }
 
   private async enrichHeroBackdrops(items: MediaItem[]): Promise<MediaItem[]> {
@@ -257,10 +274,11 @@ export class MobileDoubanService {
   }
 
   private feed(lists: HomeLists, heroMovies: MediaItem[] = lists.movies): HomeFeed {
-    const show = (items: MediaItem[]) => items.map(item => this.present(item))
+    const show = (items: MediaItem[]) => recommendedItems(items, this.store).map(item => this.present(item))
     const tv = show(lists.tv)
     const movies = show(lists.movies)
-    const hero = [...tv.slice(0, 3), ...show(heroMovies.slice(0, 2))].filter(it => it.poster || it.backdrop)
+    const featured = heroMovies === lists.movies ? movies : show(heroMovies)
+    const hero = [...tv.slice(0, 3), ...featured.slice(0, 2)].filter(it => it.poster || it.backdrop)
     const boards = [
       { title: dataCopy.rankTv, more: '/channel/tv', items: show(lists.tvRank) },
       { title: dataCopy.rankMovie, more: '/channel/movie', items: show(lists.movieRank) },
@@ -356,7 +374,8 @@ export class MobileDoubanService {
           at: this.homeLists.at,
           lists: Object.fromEntries(HOME_LISTS.map(name => [name, complete[name].map(item => item.id)])),
         })
-        void storageWrite('home-v1', body).catch(() => {})
+        this.pendingHome = body
+        this.scheduleStoreSave()
         const same = saved && HOME_LISTS.every(name => JSON.stringify(complete[name]) === JSON.stringify(saved[name]))
         if (saved && !same) this.emitHome(this.feed(complete))
       })
@@ -385,16 +404,25 @@ export class MobileDoubanService {
     const isDefaultInitial = !cursor && !query.genre && !query.region && !query.year
     const readLane = async (index: number): Promise<Normalized[]> => {
       const lane = lanes[index]!
+      const start = state.offsets[index]!
       const tags = [...new Set([...lane.tags, query.genre, query.region, query.year].filter((x): x is string => Boolean(x)))]
       const response = await this.fetchJson(
         endpoint(`${lane.kind}/recommend`, {
-          start: state.offsets[index]!,
+          start,
           count: PAGE_SIZE,
           sort: { hot: 'U', new: 'R', score: 'S' }[query.sort],
           tags: tags.join(','),
         }),
         LIST_TTL,
-        value => { requiredArray(value, 'items'); return row(value) },
+        value => {
+          const response = row(value)
+          // Do not cache a temporary gap as the end of this lane. Retry the
+          // same offset using the normal bounded metadata retry policy.
+          if (!requiredArray(value, 'items').length && (positive(response.total) ?? 0) > start) {
+            throw new DataError('INVALID_RESPONSE', 'Missing channel page', true)
+          }
+          return response
+        },
       )
       return channelRows(type, query, state, index, response)
     }
@@ -410,8 +438,8 @@ export class MobileDoubanService {
         if (isDefaultInitial) {
           for (const collection of CHANNEL_FALLBACK_COLLECTIONS[type][query.sort]) {
             try {
-              const items = await this.chartItems(collection, PAGE_SIZE)
-              if (items.length) return { items: fallbackItems(items, query.sort), next: null }
+              const rows = await this.readChart(collection, PAGE_SIZE)
+              if (rows.length) return { items: recommendedItems(fallbackItems(rows, query.sort), this.store), next: null }
             } catch {
               /* try next fallback */
             }
@@ -430,22 +458,42 @@ export class MobileDoubanService {
 
     if (lanes.length > 1 && query.sort === 'score') merged.sort((a, b) => (b.item.score ?? 0) - (a.item.score ?? 0))
     if (lanes.length > 1 && query.sort === 'new') merged.sort((a, b) => (b.item.year ?? 0) - (a.item.year ?? 0))
-    const items = this.keep(merged)
+    await this.ready
+    const items = recommendedItems(this.keep(merged), this.store)
     return { items, next: nextChannelCursor(state) }
   }
 
   private async readSubject(rawId: string, signal?: AbortSignal) {
     await this.ready
-    const known = this.store.get(`db-${rawId}`)
-    return readListedSubject(known, kind => this.fetchJson(endpoint(`${kind}/${rawId}`), DETAIL_TTL, value => {
-      const record = normalize(value, kind)
-      if (!record || record.item.id !== `db-${rawId}`) throw new DataError('NOT_FOUND', 'Douban subject not found')
-      const portraits = principalCredits({ items: list(row(value).actors) }).people
-      return { record, portraits }
-    }, signal), signal)
+    const id = 'db-' + rawId
+    const known = this.store.get(id)
+    return readListedSubject(known, kind => this.fetchJson(endpoint(`${kind}/${rawId}`), DETAIL_TTL,
+      value => parseSubject(value, kind, rawId), signal), signal, async missingTvDetail => {
+      const record = await recoverSeries(id, await this.historyListing?.(id), this.findCredits,
+        missingTvDetail ? undefined : this.readFilmography, signal)
+      if (record) this.keep([record])
+      return this.store.get(id)
+    })
+  }
+
+  async cachedListing(id: string) {
+    await this.ready
+    return this.store.get(id)?.item
   }
 
   async subject(id: string, signal?: AbortSignal): Promise<MediaItem> {
+    if (isCatalogueId(id)) {
+      await this.ready
+      checkAbort(signal)
+      const record = this.store.get(id)
+      if (record) return this.present(record.item)
+      const listing = await this.historyListing?.(id)
+      checkAbort(signal)
+      const restored = listing && normalize({ ...listing, id, type: 'tv' }, 'tv', true)
+      if (!restored) throw new DataError('NOT_FOUND', 'Catalogue listing no longer available')
+      if (listing.hideFromRecommendations) restored.item.hideFromRecommendations = true
+      return this.present(this.keep([restored])[0]!)
+    }
     const { record: detail, fromListing } = await this.readSubject(subjectId(id), signal)
     if (fromListing) return this.present(detail.item)
     const item = { ...detail.item, cast: detail.item.cast?.slice(0, LEAD_ACTORS) }
@@ -453,6 +501,7 @@ export class MobileDoubanService {
   }
 
   async detail(id: string): Promise<Detail> {
+    if (isCatalogueId(id)) return this.subject(id)
     const rawId = subjectId(id)
     const existing = this.detailFlights.get(rawId)
     if (existing) return existing
@@ -468,19 +517,9 @@ export class MobileDoubanService {
       const cast = principal?.cast.length ? principal.cast : detail.item.cast?.slice(0, LEAD_ACTORS)
       const enriched = { ...detail.item }
       if (cast?.length) enriched.cast = cast
-      if (photos.status === 'fulfilled') enriched.backdrop = landscapePhoto(photos.value)
+      if (photos.status === 'fulfilled') enriched.backdrop = landscapePhoto(photos.value) ?? enriched.backdrop
       const item = this.present(this.keep([{ ...detail, item: enriched }])[0]!)
-      if (!principal?.people.length && !portraits.length) return item
-      const participants: Credit[] | undefined = principal?.people.length ? principal.people : cast
-      const people = participants?.map(person => {
-        const actor = portraits.find(entry => person.id ? entry.id === person.id : entry.name === person.name)
-        const photo = person.photo ?? actor?.photo
-        return {
-          ...person,
-          id: person.id ?? actor?.id,
-          photo: photo ? proxyImageUrl(photo) ?? undefined : undefined,
-        }
-      })
+      const people = detailPeople(principal, cast, portraits, proxyImageUrl)
       return people?.length ? { ...item, people } : item
     })().finally(() => {
       this.detailFlights.delete(rawId)
@@ -497,15 +536,41 @@ export class MobileDoubanService {
     return { id: rawId, name, ...(photo ? { photo: proxyImageUrl(photo) ?? undefined } : {}) }
   }
 
+  private async readWorks(rawId: string, start: number) {
+    const url = endpoint(`celebrity/${rawId}/works`, { start, count: PAGE_SIZE })
+    const read = () => this.fetchJson(url, LIST_TTL, worksResponse)
+    const first = await read()
+    const count = list(first.works).length
+    const expected = Math.min(PAGE_SIZE, (positive(first.total) ?? 0) - start)
+    if (count >= expected || (count >= PAGE_TARGET && count >= expected * 0.75)) return first
+
+    // Actor search may have cached a preview. Recheck once, sharing the new
+    // request with concurrent readers and keeping any usable short page.
+    if (this.cache.get(url) === first) this.cache.delete(url)
+    let second: typeof first
+    try { second = await read() }
+    catch (error) {
+      // An empty first page lets personWorkPage try the collection and cast billing.
+      if (start === 0 || count) return first
+      throw error
+    }
+    const length = list(second.works).length
+    if (!length && (positive(second.total) ?? 0) > start) {
+      if (this.cache.get(url) === second) this.cache.delete(url)
+      if (start && !count) throw new DataError('INVALID_RESPONSE', 'Missing works page', true)
+    }
+    return length >= count ? second : first
+  }
+
   async personWorks(id: string, cursor?: string): Promise<Page<MediaItem>> {
     const rawId = personId(id)
-    const page = await personWorkPage(rawId, cursor, start =>
-      this.fetchJson(endpoint(`celebrity/${rawId}/works`, { start, count: PAGE_SIZE }), LIST_TTL, worksResponse),
+    const page = await personWorkPage(rawId, cursor, start => this.readWorks(rawId, start),
       this.readFilmography, (name, signal) => this.searchRows(name, 50, true, 12, signal))
     return { items: this.keep(page.items).map(it => this.present(it)), next: page.next }
   }
 
   async related(id: string): Promise<MediaItem[]> {
+    if (isCatalogueId(id)) return []
     const rawId = subjectId(id)
     await this.ready
     if (!this.store.get(`db-${rawId}`)) await this.subject(rawId)
@@ -515,9 +580,10 @@ export class MobileDoubanService {
       LIST_TTL,
       value => requiredArray(value),
     ).catch(optionalRecommendations)
-    return this.keep(
+    const items = this.keep(
       values.flatMap(value => normalize(value, kind) ?? []).filter(value => value.item.id !== `db-${rawId}`).slice(0, 14),
-    ).map(it => this.present(it))
+    )
+    return recommendedItems(items, this.store).map(it => this.present(it))
   }
 
   async byIds(ids: string[]): Promise<MediaItem[]> {
@@ -596,14 +662,10 @@ export class MobileDoubanService {
   }
 
   private async searchRows(q: string, count: number, paginate: boolean, maxPages = 4, signal?: AbortSignal): Promise<SearchRows> {
-    const read = (start: number) => this.fetchJson(endpoint('search/movie', { q, start, count }), SEARCH_TTL, value => {
-      requiredArray(value, 'items')
-      if (text(row(value).banned)) throw new DataError('UPSTREAM', 'Search query was rejected')
-      return row(value)
-    }, signal)
+    const read = (start: number) => this.fetchJson(endpoint('search/movie', { q, start, count }), SEARCH_TTL,
+      value => searchPageResponse(value, start), signal)
     try {
-      const first = await read(0)
-      return searchPages(first, count, paginate ? read : undefined, maxPages)
+      return await searchPages(count, read, paginate ? maxPages : 1)
     } catch (primaryError) {
       signal?.throwIfAborted()
       if (primaryError instanceof DataError && primaryError.message === 'Search query was rejected') throw primaryError
@@ -627,7 +689,7 @@ export class MobileDoubanService {
     return (await this.searchResults(query)).items
   }
 
-  async searchResults(query: string, suggestions = false, findCredits?: FindCredits): Promise<SearchResults> {
+  async searchResults(query: string, suggestions = false, findCredits?: FindCredits, preview?: (results: SearchResults) => void): Promise<SearchResults> {
     const q = query.trim().slice(0, SEARCH_QUERY_MAX)
     if (!q) return { items: [] }
     const index = initialQuery(q) ? await this.loadTitleIndex().catch(() => undefined) : undefined
@@ -654,11 +716,18 @@ export class MobileDoubanService {
       const items = this.keep(uniqueTitles(ordered).slice(0, 8)).map(it => this.present(it))
       return searchResponse(items, problem)
     }
-    if (settled[0]?.status === 'rejected' && !ordered.length) return searchResponse([], problem)
+    if (settled[0]?.status === 'rejected' && !ordered.length && (!findCredits || !missingMetadata(problem))) return searchResponse([], problem)
     await this.ready
-    const primary = settled[0]?.status === 'fulfilled' ? settled[0].value : undefined
-    const matches = await filmographySearch(q, { ...primary, values: ordered }, this.store.values(),
-      this.readFilmography, problem ? undefined : findCredits, (name, signal) => this.searchRows(name, 50, true, 12, signal))
+    const primary = settled[0]?.status === 'fulfilled' ? settled[0].value : { people: [] }
+    const matches = await filmographySearch(q, { ...primary, values: ordered, warning: problem }, this.store.values(),
+      this.readFilmography, findCredits, (name, signal) => this.searchRows(name, 50, true, 12, signal),
+      preview && (titles => preview(searchResponse(this.keep(titles.slice(0, 200)).map(it => this.present(it)), problem))))
+    for (const entry of matches.rejected ?? []) {
+      if (this.store.get(entry.item.id) === entry) {
+        this.store.delete(entry.item.id)
+        this.scheduleStoreSave()
+      }
+    }
     const items = this.keep(uniqueTitles(matches.values).slice(0, 200)).map(it => this.present(it))
     const result = searchResponse(items, problem ?? matches.warning)
     if (matches.actors) result.actors = matches.actors

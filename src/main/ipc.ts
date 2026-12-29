@@ -2,7 +2,7 @@ import type { ChannelQuery, MediaType, Quality } from '../contract/types'
 import { QUALITIES, SEARCH_QUERY_MAX } from '../contract/constants'
 import { t } from '../contract/copy'
 import type { RpcResult } from '../shared/rpc'
-import type { StateAction } from '../shared/api'
+import type { SearchResults, StateAction } from '../shared/api'
 import { extra } from '../copy.extra'
 import { CLOUD_DRIVE_PROVIDERS, type CloudDriveProvider } from '../shared/cloud-drives'
 import type { SpiderReview } from '../shared/local-spiders'
@@ -24,6 +24,7 @@ import { beginPlaybackMetric, playbackMetrics, type PlaybackStage } from '../sha
 const types = ['tv', 'movie', 'variety', 'anime', 'doc']
 const danmuPlatforms: DanmuPlatform[] = ['tencent', 'iqiyi', 'youku', 'mango', 'bilibili']
 export interface Services {
+  live?: import('../shared/live').LiveApi
   data: DoubanDataSource
   playback: PlaybackService
   routes?: Omit<CustomRoutesApi, 'builtInSources'>
@@ -37,6 +38,7 @@ export interface Services {
   user: () => UserStore
   changed: () => void
   libraryRequests?: Map<string, AbortController>
+  searchPreview?: (request: string, results: SearchResults) => void
   danmuStarts?: Map<string, AbortController>
   recovery?: () => import('../shared/api').StateRecovery
   recover?: (restoreBackup: boolean) => import('../contract/types').UserState
@@ -163,6 +165,21 @@ export async function invokeData(method: string, args: unknown[], services: Serv
 async function invokeDataImpl(method: string, args: unknown[], services: Services): Promise<unknown> {
   const { data, playback } = services
   switch (method) {
+    case 'live.get': return services.live?.get() ?? invalid()
+    case 'live.input': return services.live?.input(string(args[0], 24)) ?? invalid()
+    case 'live.tune': return services.live?.tune(string(args[0], 24), string(args[1], 24), finiteNumber(args[2]),
+      args[3] === undefined ? undefined : finiteNumber(args[3])) ?? invalid()
+    case 'live.change': {
+      const action = args[0] as Record<string, unknown> | null
+      if (!services.live || !action || typeof action !== 'object') return invalid()
+      const { type, enabled } = action
+      if (type === 'save') return services.live.change({ type, id: action.id === undefined ? undefined : string(action.id, 24),
+        name: string(action.name, MAX_ROUTE_NAME), input: string(action.input, MAX_ROUTE_BYTES) })
+      const id = string(action.id, 24)
+      if (type === 'enable' && typeof enabled === 'boolean') return services.live.change({ type, id, enabled })
+      if (type === 'activate' || type === 'refresh' || type === 'remove') return services.live.change({ type, id })
+      return invalid()
+    }
     case 'routes.get': return services.routes?.get() ?? invalid()
     case 'routes.config': return services.routes?.config?.(string(args[0], 24)) ?? invalid()
     case 'routes.builtInSources': return playback.builtInSources()
@@ -238,7 +255,9 @@ async function invokeDataImpl(method: string, args: unknown[], services: Service
     }
     case 'data.search':
     case 'data.searchResults': {
-      const result = await data.searchResults(string(args[0]), (query, signal) => playback.findCredits(query, signal))
+      const request = method === 'data.searchResults' && args[1] !== undefined ? string(args[1], 64) : undefined
+      const result = await data.searchResults(string(args[0]), (query, signal) => playback.findCredits(query, signal),
+        request ? results => services.searchPreview?.(request, results) : undefined)
       return method === 'data.search' ? result.items : result
     }
     case 'data.titleHints': return data.titleHints(string(args[0]))

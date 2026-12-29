@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { UserState } from '../contract/types'
 import type { StateAction, StateRecovery } from '../shared/api'
-import { initialUserState, parseUserState as parseState, reduceUser, validateHistory, validId } from '../shared/user-state'
+import { initialUserState, mergeProgress, parseUserState as parseState, reduceUser, savedListing, validateHistory, validId } from '../shared/user-state'
 
 export { initialUserState, reduceUser, validateHistory, validId }
 
@@ -69,6 +69,10 @@ export class UserStore {
     return JSON.stringify({ format: 'panda-state-recovery-v1', at: new Date().toISOString(), original: readFileSync(path).toString('base64'), backup: existsSync(`${path}.bak`) ? readFileSync(`${path}.bak`).toString('base64') : undefined }, null, 2)
   }
   get(): UserState { return structuredClone(this.state) }
+  listing(id: string) {
+    const value = savedListing(this.state, id)
+    return value && { ...value }
+  }
 
   async dispatch(action: StateAction): Promise<UserState> {
     if (action?.type === 'history:record') action = { ...action, entry: validateHistory(action.entry) }
@@ -78,7 +82,7 @@ export class UserStore {
       if (action?.type === 'history:record' && tail?.action.type === 'history:record' &&
           action.entry.id === tail.action.entry.id && action.entry.episode === tail.action.entry.episode &&
           action.entry.episodeKey === tail.action.entry.episodeKey) {
-        tail.action = action
+        tail.action = { type: 'history:record', entry: mergeProgress(tail.action.entry, action.entry) }
         tail.callers.push({ resolve, reject })
       } else this.pending.push({ action, callers: [{ resolve, reject }] })
       if (action?.type !== 'history:record') void this.flush()
@@ -99,6 +103,10 @@ export class UserStore {
     for (let write = this.pending.shift(); write; write = this.pending.shift()) {
       try {
         const next = reduceUser(this.state, write.action)
+        if (next === this.state) {
+          for (const caller of write.callers) caller.resolve(this.get())
+          continue
+        }
         try {
           const contents = JSON.stringify(next)
           await atomicWriteAsync(`${this.path}.bak`, this.persisted ? JSON.stringify(this.state) : contents)

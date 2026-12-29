@@ -22,6 +22,7 @@ import app.panda.tv.model.MediaItem
 import app.panda.tv.model.MediaType
 import app.panda.tv.model.Rules
 import app.panda.tv.model.StateAction
+import app.panda.tv.playback.PlaybackMatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,7 +108,7 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
         container.addView(Theme.loadingBox(ctx))
         loadJob = scope.launch {
             try {
-                val item = nav.app.douban.subject(id)
+                val item = awaitScreenRequest(scope, timeoutMs = 22_000L) { nav.app.douban.subject(id) }
                 if (destroyed) return@launch
                 detailItem = item
                 render(item)
@@ -174,10 +175,13 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
         }
         showAvailabilityLoading()
         availabilityJob = scope.launch {
+            var previewShown = false
             try {
                 val hints = nav.app.douban.workHints(item.id)
                 for (complete in listOf(false, true)) {
-                    val avail = nav.app.playback.availability(item, hints, complete, userRetry = userRetry && !complete)
+                    val avail = awaitScreenRequest(scope, timeoutMs = 30_000L) {
+                        nav.app.playback.availability(item, hints, complete, userRetry = userRetry && !complete)
+                    }
                     coroutineContext.ensureActive()
                     if (destroyed || detailItem?.id != item.id) return@launch
                     if (complete && availability == avail) continue
@@ -186,12 +190,13 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
                     detailItem = merged
                     refreshStateViews(merged)
                     renderEpisodes(merged)
+                    previewShown = true
                     if (container.isShown && container.findFocus() == null) playBtn?.requestFocus()
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                if (!destroyed && detailItem?.id == item.id) renderEpisodesError(error)
+                if (!destroyed && detailItem?.id == item.id && !previewShown) renderEpisodesError(error)
             }
         }
     }
@@ -398,7 +403,8 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
         playBtn = pBtn
         val fBtn = Theme.pillButton(ctx, Copy.Action.FAVORITE, icon = TvIcon.HEART, padH = 18, padV = 10, sp = 14.5f).apply {
             setOnClickListener {
-                nav.saveUser(StateAction.ToggleFavorite(item.id)) { next ->
+                val catalogue = PlaybackMatchers.catalogueIdentity(item)
+                nav.saveUser(StateAction.ToggleFavorite(item.id, catalogue)) { next ->
                     val added = item.id in next.favorites
                     nav.toast(if (added) Copy.Toast.FAVORITED else Copy.Toast.UNFAVORITED)
                     if (!destroyed) refreshStateViews(detailItem ?: item)

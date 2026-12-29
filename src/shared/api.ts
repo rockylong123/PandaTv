@@ -1,4 +1,4 @@
-import type { DataSource, HistoryEntry, HomeFeed, MediaItem, Page, Person, Playback, Quality, Settings, UserState } from '../contract/types'
+import type { CatalogueIdentity, DataSource, HistoryEntry, HomeFeed, MediaItem, Page, Person, Playback, Quality, Settings, UserState } from '../contract/types'
 import type { AlignInput, AlignmentResult, SourceHealthSnapshot } from './rules/types'
 import type { ResolvedAlignmentConfig, ResolvedBudgetConfig, ResolvedBufferConfig } from './rules/config'
 import type { DanmuCandidateSummary, DanmuFetchResult, DanmuPlatform, DanmuTuple } from '../main/danmu/types'
@@ -20,7 +20,10 @@ export interface DanmuRequestInput {
   requestKey?: string
 }
 
-export type Availability = Pick<MediaItem, 'episodes' | 'episodeNumbers' | 'episodeTitles' | 'episodeKeys'>
+export type Availability = Pick<MediaItem, 'episodes' | 'episodeNumbers' | 'episodeTitles' | 'episodeKeys'> & {
+  /** Original issue labels when the episode grid only displays positions. */
+  danmuTitles?: string[]
+}
 /** One of the people on a title's page. With an `id` their works can be listed; `photo` is absent when there is none. */
 export type Credit = Person & { id?: string; photo?: string }
 /**
@@ -31,14 +34,16 @@ export type Detail = MediaItem & { people?: Credit[] }
 export type PersonInfo = { id: string; name: string; photo?: string }
 /** The sources that carry an episode, best first, and the one it is playing from. */
 export type PlaySources = { current?: string; manual?: boolean; list: { key: string; name: string }[] }
-export type WindowState = { maximized: boolean; fullscreen: boolean }
+export type WindowState = { maximized: boolean; fullscreen: boolean; fullscreenLocked?: boolean }
 export type StateAction =
-  | { type: 'favorite'; id: string }
+  | { type: 'favorite'; id: string; catalogue?: CatalogueIdentity }
   | { type: 'favorite:remove'; id: string }
+  | { type: 'favorite:restore'; listings: Record<string, CatalogueIdentity> }
   | { type: 'history:record'; entry: HistoryEntry }
   | { type: 'history:remove'; id: string }
   | { type: 'history:restore'; entry: HistoryEntry }
   | { type: 'history:clear' }
+  | { type: 'history:merge'; entries: HistoryEntry[] }
   | { type: 'search:add'; query: string }
   | { type: 'search:clear' }
   | { type: 'settings'; patch: Partial<Settings> }
@@ -66,6 +71,8 @@ export type MobileCast = {
 }
 
 export interface PandaBridge {
+  live: import('./live').LiveApi
+  syncHistory?(): Promise<{ synced: number; failed: number }>
   cast?: MobileCast
   routes: CustomRoutesApi
   drpy: DrpyRoutesApi
@@ -75,7 +82,7 @@ export interface PandaBridge {
     subject(id: string): Promise<MediaItem>
     libraryPage(ids: string[], cursor?: string, request?: string, cachedOnly?: boolean): Promise<LibraryPage>
     cancelLibrary(request: string): Promise<void>
-    searchResults?(query: string): Promise<SearchResults>
+    searchResults?(query: string, preview?: (results: SearchResults) => void): Promise<SearchResults>
     /** Catalogue-derived search terms for local initials completion; no film metadata. */
     titleHints(query: string): Promise<string[]>
     person(id: string): Promise<PersonInfo>
@@ -90,7 +97,7 @@ export interface PandaBridge {
     acceptSwitch(id: string, episode: number, selectionId: number, episodeKey?: string): Promise<boolean>
     confirmPlayback(id: string, episode: number, lineKey: string, episodeKey?: string): Promise<void>
     /** Layered time alignment for a source switch. The renderer supplies frame scores, never thresholds. */
-    align(input: AlignInput): Promise<AlignmentResult>
+    align(input: AlignInput, attempt?: 'probe' | 'manual'): Promise<AlignmentResult>
     /** The episode from the one source the viewer picked. */
     playbackFrom(id: string, episode: number, source: string, quality?: Quality): Promise<Playback>
     /** A home feed read after the one `home()` answered with, when it differs. */
@@ -119,7 +126,11 @@ export interface PandaBridge {
     minimize(): Promise<void>
     maximize(): Promise<void>
     close(): Promise<void>
+    tablet?: boolean
+    rotatePlayerInPage?: boolean
+    animatePlayerRotation?: boolean
     fullscreen(value: boolean): Promise<void>
+    setFullscreenLocked?(locked: boolean): Promise<void>
     getState(): Promise<WindowState>
     subscribe(listener: (state: WindowState) => void): () => void
   }

@@ -60,10 +60,12 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
     }
 
     private lateinit var autoNextSwitch: SwitchView
+    private lateinit var historySwitch: SwitchView
     private lateinit var skipIntroSwitch: SwitchView
     private lateinit var homeDomesticSwitch: SwitchView
     private lateinit var qualityValueTv: TextView
     private lateinit var speedValueTv: TextView
+    private lateinit var clockValueTv: TextView
     private lateinit var liveRenderModeValueTv: TextView
     private lateinit var tvBoxValueTv: TextView
     private lateinit var cloudValueTv: TextView
@@ -169,7 +171,20 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
             }) { syncValues() }
         })
 
+        clockValueTv = Theme.label(ctx, s.fullscreenClock.label, sp = 14f, color = Theme.PAPER_70, bold = true)
+        col.addView(rowShell("全屏时钟", trailing = clockValueTv) {
+            nav.saveUser({ StateAction.UpdateSettings(fullscreenClock = it.settings.fullscreenClock.next()) }) { syncValues() }
+        })
+
         col.addView(sectionLabel(Copy.SettingsCopy.DATA))
+        historySwitch = SwitchView(ctx, s.lanHistory)
+        col.addView(rowShell(Copy.Me.SHARING, trailing = historySwitch) {
+            if (nav.app.userStore.get().settings.lanHistory) {
+                nav.saveUser(StateAction.UpdateSettings(lanHistory = false)) { syncValues() }
+            } else nav.confirm(Copy.Me.SYNC_DESCRIPTION, "开启") {
+                nav.saveUser(StateAction.UpdateSettings(lanHistory = true)) { syncValues() }
+            }
+        })
         col.addView(rowShell(Copy.SettingsCopy.CLEAR_HISTORY, trailing = Theme.label(ctx, Copy.Action.CLEAR, sp = 14f, color = Theme.CINNABAR_400, bold = true), danger = true) {
             nav.confirm(Copy.Me.CLEAR_HISTORY_TITLE, Copy.Action.CLEAR, destructive = true) {
                 nav.saveUser(StateAction.ClearHistory) { nav.toast(Copy.Toast.CLEARED) }
@@ -267,10 +282,12 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
     private fun syncValues() {
         val s = nav.app.userStore.get().settings
         autoNextSwitch.setChecked(s.autoNext)
+        historySwitch.setChecked(s.lanHistory)
         skipIntroSwitch.setChecked(s.skipIntro)
         homeDomesticSwitch.setChecked(s.homeDomestic)
         qualityValueTv.text = s.quality.label
         speedValueTv.text = Rules.speedLabel(s.speed)
+        clockValueTv.text = s.fullscreenClock.label
         liveRenderModeValueTv.text = s.liveRenderMode.label
         tvBoxValueTv.text = "管理"
         val cloudCount = nav.app.tvBox.cloudStore.all().size

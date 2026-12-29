@@ -1,6 +1,7 @@
 package app.panda.tv
 
 import app.panda.tv.data.CatalogueCredit
+import app.panda.tv.data.CatalogueSeries
 import app.panda.tv.data.DoubanDataSource
 import app.panda.tv.data.DataError
 import app.panda.tv.data.DataErrorCode
@@ -22,6 +23,122 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class TitleSearchTest {
+    @Test fun `temporary empty search pages keep other titles and only the gap is retried`() = runBlocking {
+        for (gap in listOf(0, 50)) {
+            val starts = java.util.Collections.synchronizedList(mutableListOf<Int>())
+            var restored = false
+            val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+                val uri = URI(url)
+                if (!uri.path.endsWith("/search/movie")) return@MetadataFetcher HttpReply(200, "[]")
+                val start = uri.query.split("&").first { it.startsWith("start=") }.substringAfter("=").toInt()
+                starts.add(start)
+                val card = if (start == gap && !restored) "" else
+                    """{"id":"${start + 1}","title":"雨天$start","type":"movie"}"""
+                HttpReply(200, """{"items":[$card],"total":101}""")
+            })
+            val partial = data.searchResults("雨天")
+            assertEquals(listOf(0, 50, 100).filterNot { it == gap }.map { "db-${it + 1}" }, partial.items.map { it.id })
+            assertTrue(partial.incomplete)
+            restored = true
+            val complete = data.searchResults("雨天")
+            assertFalse(complete.incomplete)
+            assertEquals(listOf("db-1", "db-51", "db-101"), complete.items.map { it.id })
+            assertEquals(listOf(0, 50, 100, gap).sorted(), starts.sorted())
+        }
+    }
+
+    @Test fun `search distinguishes a temporarily missing result from an empty catalogue`() = runBlocking {
+        var total = 1
+        val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+            if (URI(url).path.endsWith("/search/movie")) HttpReply(200, """{"items":[],"total":$total}""")
+            else HttpReply(200, "[]")
+        })
+        val error = runCatching { data.searchResults("雨天") }.exceptionOrNull()
+        assertTrue(error is DataError && error.retryable)
+        total = 0
+        val empty = data.searchResults("雨天")
+        assertTrue(empty.items.isEmpty())
+        assertFalse(empty.incomplete)
+    }
+
+    @Test fun missingFirstPageStillChecksExactSeriesAndAllowsSavedMatches() = runBlocking {
+        val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+            when {
+                URI(url).path.endsWith("/search/movie") -> HttpReply(200, """{"items":[],"total":1}""")
+                URI(url).path.endsWith("/tv/42") -> HttpReply(200, """{"id":"42","type":"tv","title":"在途","year":"2025"}""")
+                else -> HttpReply(200, "[]")
+            }
+        })
+        val series = CatalogueSeries("在途", 2025, listOf("剧情"), listOf("甲甲"))
+        val result = data.searchResults("在途") { listOf(CatalogueCredit("db-42", "甲甲", series)) }
+        assertEquals("db-42", result.items.single().id)
+        assertTrue(result.incomplete)
+        assertEquals("db-42", data.searchResults("在途").items.single().id)
+    }
+
+    @Test fun exactMovieVisibleBeforeCheckingNamesakeSeries() = runBlocking {
+        val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+            when {
+                URI(url).path.endsWith("/search/movie") -> HttpReply(200,
+                    """{"items":[{"id":"30","title":"逆爱","type":"movie","year":"2016"}]}""")
+                URI(url).path == "/j/subject_suggest" -> HttpReply(200, "[]")
+                else -> HttpReply(404, "{}")
+            }
+        })
+        val order = mutableListOf<String>()
+        val result = data.searchResults("逆爱", preview = { order.add(it.items.first().id) }) {
+            order.add("catalogues")
+            listOf(CatalogueCredit("db-42", "甲甲", CatalogueSeries("逆爱", 2025, listOf("剧情"), listOf("甲甲"))))
+        }
+        assertEquals(listOf("db-30", "catalogues"), order)
+        assertEquals(listOf("db-42", "db-30"), result.items.map { it.id })
+    }
+
+    @Test fun `filtered cards and detail responses stay hidden even with independent listings`() = runBlocking {
+        val filtered = """{"id":"42","title":"在途","type":"tv","genres":["情色"]}"""
+        for (card in listOf(true, false)) {
+            val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+                when {
+                    URI(url).path.endsWith("/search/movie") -> HttpReply(200,
+                        if (card) """{"items":[{"target":$filtered}]}""" else """{"items":[]}""")
+                    URI(url).path == "/j/subject_suggest" -> HttpReply(200, "[]")
+                    card -> HttpReply(403, "{}")
+                    else -> HttpReply(200, filtered)
+                }
+            })
+            val series = CatalogueSeries("在途", 2026, listOf("剧情", "同性"), listOf("甲甲"))
+            val result = data.searchResults("在途") { listOf(CatalogueCredit("db-42", "甲甲", series)) }
+            assertTrue(result.items.isEmpty())
+        }
+    }
+
+    @Test fun recheckedSeriesKeepsItsCacheOnlyDuringAnOutage() = runBlocking {
+        val year = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR) + 1
+        val series = CatalogueSeries("在途", year, listOf("剧情"), listOf("甲甲"))
+        val credits = listOf(CatalogueCredit("db-42", "甲甲", series))
+        for (outage in listOf(false, true)) {
+            var missing = true
+            val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+                when {
+                    URI(url).path.endsWith("/search/movie") -> HttpReply(200,
+                        """{"items":[{"id":"30","title":"在途","type":"movie"}]}""")
+                    URI(url).path == "/j/subject_suggest" -> HttpReply(200, "[]")
+                    missing -> HttpReply(404, "{}")
+                    outage -> HttpReply(503, "{}")
+                    else -> HttpReply(200, """{"id":"42","title":"在途","type":"tv","genres":["情色"]}""")
+                }
+            })
+            assertTrue(data.searchResults("在途") { credits }.items.first().catalogueFallback)
+            missing = false
+            val preview = mutableListOf<String>()
+            val result = data.searchResults("在途", preview = { rows -> preview.addAll(rows.items.map { it.id }) }) { credits }
+            val expected = if (outage) listOf("db-30", "db-42") else listOf("db-30")
+            assertEquals(expected, result.items.map { it.id })
+            assertEquals(listOf("db-30"), preview)
+            assertEquals(expected, data.searchResults("在途") { emptyList() }.items.map { it.id })
+        }
+    }
+
     private fun asset(name: String): String = listOf(File("src/main/assets/$name"), File("app/src/main/assets/$name"))
         .first { it.exists() }.readText(Charsets.UTF_8)
 

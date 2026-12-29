@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, readdirSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createPackage } from '@electron/asar';
 import { metadata, propertyValue, prepareSigning, cleanSigning, packageNames, checksums } from './ci-release.mjs';
 import { changedTargets } from './changed-targets.mjs';
+import { syncVersions, checkVersions } from './versions.mjs';
 
 test('CI and release classification rebuild consumers of shared files', () => {
   const all = { desktop: true, tv: true, android: true, ios: true };
@@ -24,7 +25,10 @@ test('CI and release classification rebuild consumers of shared files', () => {
   assert.deepEqual(changedTargets(['LICENSE']), all);
   assert.deepEqual(changedTargets(['resources/third-party-sources.txt']), all);
   assert.deepEqual(changedTargets(['resources/drpy/official-routes.json']), all);
-  assert.deepEqual(changedTargets(['e2e/mobile.production.spec.ts']), { ...all, tv: false });
+  for (const path of ['e2e/mobile.production.spec.ts', 'e2e/mobile-fixture.ts', 'e2e/global-setup.ts',
+    'e2e/quality-performance.ts', 'e2e/quality-reporter.ts']) {
+    assert.deepEqual(changedTargets([path]), { ...all, tv: false }, path);
+  }
   assert.deepEqual(changedTargets(['android/app/build.gradle.kts']), { ...none, android: true });
   for (const source of JSON.parse(readFileSync('android/tvbox-runtime-sources.json', 'utf8'))) {
     const path = `tv/app/src/main/java/${source}`;
@@ -61,6 +65,25 @@ function temporary(t) {
   t.after(() => rmSync(path, { recursive: true, force: true }));
   return path;
 }
+
+test('builds validate every version mirror before writing and leave synchronized files untouched', t => {
+  const root = temporary(t);
+  mkdirSync(join(root, 'ios'));
+  writeFileSync(join(root, 'versions.json'), readFileSync('versions.json'));
+  const pkg = join(root, 'package.json'), lock = join(root, 'package-lock.json'), ios = join(root, 'ios/project.yml');
+  writeFileSync(pkg, '{}');
+  writeFileSync(lock, '{"packages":{"":{}}}');
+  writeFileSync(ios, 'MARKETING_VERSION: "0"\n');
+  assert.throws(() => syncVersions(root), /CURRENT_PROJECT_VERSION/);
+  assert.equal(readFileSync(pkg, 'utf8'), '{}');
+  writeFileSync(ios, 'MARKETING_VERSION: "0"\nCURRENT_PROJECT_VERSION: "1"\n');
+  syncVersions(root);
+  assert.deepEqual(checkVersions(root), []);
+  const mirrors = [pkg, lock, ios];
+  for (const path of mirrors) utimesSync(path, 1000000000, 1000000000);
+  syncVersions(root);
+  for (const path of mirrors) assert.equal(statSync(path).mtimeMs, 1000000000000);
+});
 
 test('the ASAR gate rejects test and script directories on the packaging host', async t => {
   const root = temporary(t);

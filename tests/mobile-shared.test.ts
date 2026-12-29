@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { md5Hex, sha256Hex, toBase64Url, utf8ToBase64 } from '../src/shared/hash'
 import { resolveFormFactor, isMobilePlatform, isAppleMobile } from '../src/renderer/device'
 import { initialUserState, parseUserState, reduceUser } from '../src/shared/user-state'
+import * as fc from 'fast-check'
 
 describe('pure hash helpers parity with Node crypto', () => {
   const vectors = ['', 'abc', 'Panda 影视 弹幕 123', 'a'.repeat(55), 'a'.repeat(56), 'a'.repeat(64), 'a'.repeat(128)]
@@ -58,9 +59,41 @@ describe('mobile & tablet form-factor detection', () => {
     expect(resolveFormFactor('android', 600, 960)).toBe('tablet')
     expect(resolveFormFactor('android', 599, 960)).toBe('phone')
   })
+
+  it('keeps a zoomed Android tablet wide in landscape and adapts to a narrow window', () => {
+    expect(resolveFormFactor('android', 1024, 576, true)).toBe('tablet')
+    expect(resolveFormFactor('android', 1024, 350, true)).toBe('tablet')
+    expect(resolveFormFactor('android', 576, 1024, true)).toBe('phone')
+    expect(resolveFormFactor('android', 915, 412, false)).toBe('phone')
+  })
 })
 
 describe('shared user state reducer', () => {
+  it('retains independently changed settings and recent searches across repeated reloads', () => {
+    const edits = fc.array(fc.oneof(
+      fc.record({ type: fc.constant('settings' as const), patch: fc.record({ muted: fc.boolean() }) }),
+      fc.record({ type: fc.constant('settings' as const), patch: fc.record({ volume: fc.integer({ min: 0, max: 100 }).map(n => n / 100) }) }),
+      fc.record({ type: fc.constant('search:add' as const), query: fc.constantFrom(' 飞驰 ', '星球', '飞驰', ' ') }),
+      fc.constant({ type: 'search:clear' as const }),
+    ), { minLength: 1, maxLength: 30 })
+    fc.assert(fc.property(edits, actions => {
+      let state = initialUserState()
+      const settings = { ...state.settings }
+      const history = new Set<string>()
+      for (const action of actions) {
+        if (action.type === 'settings') Object.assign(settings, action.patch)
+        else if (action.type === 'search:clear') history.clear()
+        else if (action.query.trim()) {
+          history.delete(action.query.trim())
+          history.add(action.query.trim())
+        }
+        state = parseUserState(JSON.stringify(reduceUser(state, action)))
+      }
+      expect(state.settings).toEqual(settings)
+      expect(state.searches).toEqual([...history].reverse())
+    }))
+  })
+
   it('opens older duplicate records with the latest progress and unique, nonempty searches', () => {
     const entry = { id: 'db-41', episode: 1, position: 20, duration: 100, at: 100 }
     const state = parseUserState(JSON.stringify({
@@ -69,6 +102,28 @@ describe('shared user state reducer', () => {
     }))
     expect(state.history.map(item => [item.id, item.position])).toEqual([['db-41', 45], ['db-42', 20]])
     expect(state.searches).toEqual(['浮生', '三体'])
+  })
+
+  it('keeps playable records when legacy duplicates split the title and progress', () => {
+    const old = { id: 'db-41', episode: 1, position: 20, duration: 100, at: 100,
+      catalogue: { title: '回归剧集', year: 2023, catalogueFallback: true } }
+    const newer = { id: old.id, episode: 2, position: 10, duration: 100, at: 200 }
+    for (const history of [[old, newer], [newer, old]]) {
+      const state = parseUserState(JSON.stringify({ ...initialUserState(), history, favorites: [old.id] }))
+      expect(state.history).toEqual([{ ...newer, catalogue: old.catalogue }])
+      expect(state.favoriteListings[old.id]).toEqual(old.catalogue)
+    }
+  })
+
+  it('isolates a damaged favorite while preserving valid titles and progress', () => {
+    const entry = { id: 'db-41', episode: 1, position: 20, duration: 100, at: 100 }
+    const state = parseUserState(JSON.stringify({
+      ...initialUserState(), favorites: ['db-42', null, 'invalid', entry.id], history: [entry],
+    }))
+    expect(state.favorites).toEqual(['db-42', entry.id])
+    expect(state.history).toEqual([entry])
+    expect(() => reduceUser(state, { type: 'favorite', id: 'invalid' })).toThrow('INVALID_INPUT')
+    expect(() => parseUserState('{"favorites":null}')).toThrow('STATE_CORRUPT')
   })
 
   it('round-trips favorites, history, searches, and settings cleanly', () => {

@@ -1,19 +1,27 @@
-import type { AppNotice, PandaBridge, UpdateDownloadProgress, WindowState } from '../shared/api'
+import type { AppNotice, PandaBridge, SearchResults, UpdateDownloadProgress } from '../shared/api'
 import { extra } from '../copy.extra'
 import { mobileCast } from './casting'
 import type { CustomRoutes } from '../shared/custom-routes'
 import type { DrpyRoutes } from '../shared/drpy-routes'
 import { CombinedPlaybackRoutes } from '../shared/playback-routes'
 import { MobileDoubanService } from './douban'
+import type { FindCredits } from '../main/data/filmography'
 import { loadNativeConfig, nativeAction } from './native-bridge'
+import { createMobileWindow, installAndroidInsets } from './window'
 import type { MobilePlaybackService } from './playback'
 import { createMobileUpdater } from './updates'
 import { mobileUserStore } from './user-store'
+import { restoreFavoriteListings } from '../shared/user-state'
+import { mobileHistorySync } from './lan-history'
 import { playbackMetrics } from '../shared/playback-metrics'
 
 export async function installMobileBridge(): Promise<PandaBridge> {
   const cfg = await loadNativeConfig()
-  const douban = new MobileDoubanService()
+  if (cfg.platform === 'android') installAndroidInsets()
+  const { user, listing } = mobileUserStore()
+  const findCredits: FindCredits = (query, signal) => withPlayback(playback => playback.findCredits(query, signal))
+  const douban = new MobileDoubanService(listing, findCredits)
+  void restoreFavoriteListings(user, id => douban.cachedListing(id)).catch(() => console.info('[metadata] Could not restore favorites'))
   let routesFlight: Promise<CustomRoutes> | undefined
   let drpyFlight: Promise<DrpyRoutes> | undefined
   let playbackFlight: Promise<MobilePlaybackService> | undefined
@@ -38,26 +46,15 @@ export async function installMobileBridge(): Promise<PandaBridge> {
   const withRoutes = <T>(call: (routes: CustomRoutes) => Promise<T>) => getRoutes().then(call)
   const withDrpy = <T>(call: (drpy: DrpyRoutes) => Promise<T>) => getDrpy().then(call)
   const withPlayback = <T>(call: (playback: MobilePlaybackService) => Promise<T>) => getPlayback().then(call)
-  const searchResults = (q: string) => douban.searchResults(q, false, (query, signal) =>
-    withPlayback(playback => playback.findCredits(query, signal)))
+  const searchResults = (q: string, preview?: (results: SearchResults) => void) => douban.searchResults(q, false, findCredits, preview)
   let danmu: Promise<InstanceType<typeof import('../main/danmu/service').DanmuService>> | undefined
   const danmuStarts = new Map<string, AbortController>()
   const updater = createMobileUpdater()
 
-  const windowListeners = new Set<(state: WindowState) => void>()
   const noticeListeners = new Set<(notice: AppNotice) => void>()
   const progressListeners = new Set<(progress: UpdateDownloadProgress) => void>()
   const beforeCloseListeners = new Set<() => void | Promise<void>>()
   beforeCloseListeners.add(async () => { await (await playbackFlight)?.flush() })
-
-  let windowState: WindowState = { maximized: false, fullscreen: false }
-  let fullscreenRequest = Promise.resolve()
-  let appliedFullscreen = false
-  let fullscreenGeneration = 0
-
-  const emitWindowState = () => {
-    for (const listener of windowListeners) listener({ ...windowState })
-  }
 
   const flushBeforeClose = () => {
     for (const listener of beforeCloseListeners) {
@@ -75,6 +72,12 @@ export async function installMobileBridge(): Promise<PandaBridge> {
   }
 
   const bridge: PandaBridge = {
+    live: {
+      get: async () => (await import('./live')).mobileLive.get(),
+      input: async id => (await import('./live')).mobileLive.input(id),
+      change: async action => (await import('./live')).mobileLive.change(action),
+      tune: async (source, channel, line, start) => (await import('./live')).mobileLive.tune(source, channel, line, start),
+    },
     cast: mobileCast(cfg),
     routes: cfg.platform === 'android' ? {
       get: () => withRoutes(routes => routes.get()),
@@ -133,7 +136,7 @@ export async function installMobileBridge(): Promise<PandaBridge> {
       prepareSwitch: (id, episode, options) => withPlayback(playback => playback.prepareSwitch(id, episode, options)),
       acceptSwitch: (id, episode, selectionId, episodeKey) => withPlayback(playback => playback.acceptSwitch(id, episode, selectionId, episodeKey)),
       confirmPlayback: (id, episode, line, key) => withPlayback(playback => playback.confirmPlayback(id, episode, line, key)),
-      align: input => withPlayback(playback => playback.align(input)),
+      align: (input, attempt) => withPlayback(playback => playback.align(input, attempt)),
       playbackFrom: (id, episode, source, quality) => withPlayback(playback => playback.playbackFrom(id, episode, source, quality)),
       onHome: listener => douban.onHome(listener),
       onCatalogueUpdate: listener => { catalogueListeners.add(listener); return () => { catalogueListeners.delete(listener) } },
@@ -189,33 +192,12 @@ export async function installMobileBridge(): Promise<PandaBridge> {
         service?.cancel(requestKey)
       },
     },
-    user: mobileUserStore(),
+    user,
     window: {
-      minimize: async () => {},
-      maximize: async () => {},
-      close: async () => {},
-      fullscreen: value => {
-        if (windowState.fullscreen === value) return fullscreenRequest
-        const generation = ++fullscreenGeneration
-        windowState = { ...windowState, fullscreen: value }
-        fullscreenRequest = fullscreenRequest.catch(() => {}).then(async () => {
-          await nativeAction('fullscreen', { enabled: value })
-          appliedFullscreen = value
-        }).catch(error => {
-          if (generation === fullscreenGeneration) {
-            windowState = { ...windowState, fullscreen: appliedFullscreen }
-            emitWindowState()
-          }
-          throw error
-        })
-        emitWindowState()
-        return fullscreenRequest
-      },
-      getState: async () => ({ ...windowState }),
-      subscribe: listener => {
-        windowListeners.add(listener)
-        return () => { windowListeners.delete(listener) }
-      },
+      ...createMobileWindow(cfg.platform, payload => nativeAction('fullscreen', payload)),
+      tablet: cfg.platform === 'android' && cfg.tablet === true,
+      rotatePlayerInPage: cfg.platform === 'android' && cfg.rotatePlayerInPage === true,
+      animatePlayerRotation: cfg.platform === 'android' && cfg.animatePlayerRotation === true,
     },
     app: {
       platform: cfg.platform,
@@ -244,5 +226,6 @@ export async function installMobileBridge(): Promise<PandaBridge> {
   }
 
   window.panda = bridge
+  if (cfg.token) bridge.syncHistory = mobileHistorySync(cfg, bridge.user, id => douban.cachedListing(id))
   return bridge
 }

@@ -9,29 +9,30 @@ import { DANMU_AREAS, DANMU_COLOR_MODES, DANMU_MAX_BLOCK_WORD_LENGTH, DANMU_MAX_
 import { clock, endPosition, episodeHeading, episodeToPlay, nextEpisode, resumePosition, showSkipIntro, speedButtonLabel, speedLabel, startPosition, upNextSeconds, volumeIcon } from '../contract/rules'
 import { fmt, t } from '../contract/copy'
 import { extra } from '../copy.extra'
-import type { Availability, DanmuFetchResult, PlaySources } from '../shared/api'
+import type { Availability, DanmuFetchResult, PlaySources, WindowState } from '../shared/api'
 import type { PlaybackRuntimeRules } from '../shared/api'
 import { evaluateSwitch } from '../shared/rules/switch-budget'
 import { shouldTakeOver } from '../shared/rules/buffer'
 import type { BufferSample, BufferScene, FrameSample, SwitchEvent } from '../shared/rules/types'
 import { dataAttr, Icon, IconButton, MediaImage, SelectMenu, SelectMenuFooterAction } from './components'
+import { FullscreenClock } from './FullscreenClock'
 import { EpisodePicker } from './MobileEpisodes'
 import { MobilePlayerPicker } from './MobilePlayerPicker'
 import { DanmuOverlay } from './DanmuOverlay'
 import { AirPlayCasting, DlnaCasting } from './PlayerCasting'
-import { usePlayerGestures } from './player-gestures'
+import { isDoubleTap, usePlayerGestures, type SwipePreview } from './player-gestures'
 import { isPlayerRotated, playerPointerRatio } from './player-coordinates'
-import { useFullscreenLayout } from './fullscreen-layout'
+import { subscribeWindowState, useFullscreenLayout } from './fullscreen-layout'
 import { coverZoomFor, MIN_VIDEO_ZOOM, videoFrameStyle, type PinchTarget, type VideoFitMode } from './video-frame'
 import { countBlockedDanmu } from './danmu-engine'
 import { errorText, useCatalogueRevision, useNotify, useRemote, useUser } from './state'
 import { back, dismissBackLayer, episodePath, go, useBackHandler } from './router'
-import { bufferedRanges, needsStartupSeek, playbackBuffer, playbackHistory, playbackProgress, qualityLevelIndex, resolutionQuality } from './player-model'
+import { bufferedRanges, catalogueHint, needsStartupSeek, playbackBuffer, playbackHistory, playbackProgress, playbackWatch, qualityLevelIndex, resolutionQuality } from './player-model'
 import { createFrameRateState, sampleFrameRate } from './playback-adaptation'
 import { playbackPreferences as sessionPreferences } from './playback-preferences'
-import { StartupWatchdog } from './startup-watchdog'
+import { PausedFrameLoader, StartupSeekCheck, StartupWatchdog } from './startup-watchdog'
 import { beginPlaybackMetric, recordPlaybackMetric } from '../shared/playback-metrics'
-import { manualSwitchOffset, scorePlaybackOffsets, videoFrameSample, waitForSeek } from './playback-alignment'
+import { createVideoSampler, manualSwitchOffset, scorePlaybackOffsets, waitForSeek } from './playback-alignment'
 import { isAppleMobile, isMobilePlatform } from './device'
 import { checkAbort } from './abort'
 import { codecLabel, probeMediaInfo, type MediaInfoProbe } from './media-info-probe'
@@ -162,9 +163,22 @@ export default function Player({
 }) {
   const { state } = useUser()
   const notify = useNotify()
-  const history = useRef(state.history.find(entry => entry.id === id))
-  const preferred = requested || Math.min(history.current?.episode ?? 1, 10000)
-  const preferredKey = requested ? requestedKey : history.current?.episodeKey
+  // PlayerMedia remounts when autoplay advances to the next episode.
+  const [windowState, setWindowState] = useState<WindowState>({ maximized: false, fullscreen: false })
+  useEffect(() => {
+    let initial = true
+    const unsubscribe = subscribeWindowState(value => {
+      initial = false
+      setWindowState(value)
+    })
+    void window.panda.window.getState().then(value => {
+      if (initial) setWindowState(value)
+    }).catch(error => notify(errorText(error)))
+    return () => { initial = false; unsubscribe() }
+  }, [notify])
+  const [history] = useState(() => state.history.find(entry => entry.id === id))
+  const preferred = requested || Math.min(history?.episode ?? 1, 10000)
+  const preferredKey = requested ? requestedKey : history?.episodeKey
   const item = useRemote(() => window.panda.data.subject(id), [id])
   const catalogueRevision = useCatalogueRevision(id)
   const availability = useRemote(() => window.panda.data.availability(id, preferred, preferredKey), [id, catalogueRevision, preferred, preferredKey], true)
@@ -215,6 +229,7 @@ export default function Player({
   return <PlayerMedia
     key={embedded ? `${media.id}:${initial.number}:${initial.key ?? ''}` : undefined}
     item={media}
+    windowState={windowState}
     requested={initial.number}
     episodeKey={initial.key}
     catalogueRevision={catalogueRevision}
@@ -225,8 +240,36 @@ export default function Player({
   />
 }
 
+function LockedScreen({ onUnlock }: { onUnlock: () => void }) {
+  const [visible, setVisible] = useState(false)
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const lastTap = useRef<{ time: number; x: number; y: number }>(undefined)
+  const reveal = (event?: React.MouseEvent) => {
+    lastTap.current = event ? { time: Date.now(), x: event.clientX, y: event.clientY } : undefined
+    clearTimeout(timer.current)
+    setVisible(true)
+    timer.current = setTimeout(() => setVisible(false), PLAYER_IDLE_MS)
+  }
+  const unlock = (event: React.MouseEvent) => {
+    // A double tap at the edge may land on the control the first tap revealed.
+    if (lastTap.current && event.detail && isDoubleTap(lastTap.current, event.clientX, event.clientY, Date.now())) return
+    onUnlock()
+  }
+  useEffect(() => () => clearTimeout(timer.current), [])
+  useBackHandler(true, reveal)
+
+  return <>
+    <button type="button" className="player__lock-shield" aria-label={extra.showUnlock}
+      onClick={reveal} onContextMenu={event => event.preventDefault()} />
+    {visible && <button type="button" className="player__unlock" aria-label={extra.unlockScreen} onClick={unlock}>
+      <Icon name="lock" size="lg" />
+    </button>}
+  </>
+}
+
 function PlayerMedia({
   item,
+  windowState: { fullscreen, fullscreenLocked },
   requested,
   episodeKey,
   catalogueRevision,
@@ -235,7 +278,8 @@ function PlayerMedia({
   manualSelection,
   onSelectEpisode,
 }: {
-  item: MediaItem
+  item: MediaItem & Availability
+  windowState: WindowState
   requested: number
   episodeKey?: string
   catalogueRevision: number
@@ -251,12 +295,14 @@ function PlayerMedia({
   const root = useRef<HTMLDivElement>(null)
   const video = useRef<HTMLVideoElement>(null)
   const seekBar = useRef<HTMLDivElement>(null)
+  const seekFill = useRef<HTMLElement>(null)
+  const seekCursor = useRef<HTMLSpanElement>(null)
   const currentTimeLabel = useRef<HTMLTimeElement>(null)
   const seekDragging = useRef(false)
   const seekDragFrame = useRef(0)
-  const seekDragPending = useRef<{ ratio: number; position: number } | null>(null)
+  const seekDragPending = useRef<{ x: number; y: number } | null>(null)
   const inlinePress = useRef(false)
-  const handoff = useRef<HTMLImageElement>(null)
+  const handoff = useRef<HTMLCanvasElement>(null)
   const handoffPending = useRef(false)
   const bridgeActive = useRef(false)
   // Keep the last source that showed a picture until a replacement shows one too.
@@ -269,20 +315,23 @@ function PlayerMedia({
   const panel = useRef<HTMLDivElement>(null)
   const panelClose = useRef<HTMLButtonElement>(null)
   const hls = useRef<Hls | null>(null)
-  const initialHistory = useRef(state.history.find(entry => entry.id === item.id))
+  // Resolve the initial resume point once, outside subsequent video clock updates.
+  const [initialHistory] = useState(() => state.history.find(entry => entry.id === item.id))
   // Requested playhead on the last presented source's timeline during a handoff.
   const retryPosition = useRef<number | null>(null)
   const prepared = useRef<number | undefined>(undefined)
   const started = useRef(false)
-  const savingAt = useRef(0)
+  const savingAt = useRef(-Infinity)
+  const observedProgress = useRef<{ episode: number; position: number; at: number } | null>(null)
   const switchEvents = useRef<SwitchEvent[]>([])
   const bufferSamples = useRef<BufferSample[]>([])
   const detachMedia = useRef<(() => void) | undefined>(undefined)
-  const installed = useRef<{ source: Playback; offset: number; targetPosition: number; positionTries: number } | undefined>(undefined)
+  const installed = useRef<{ source: Playback; offset: number; targetPosition: number; positionTries: number; frame: PausedFrameLoader } | undefined>(undefined)
   /** Addresses rejected during the current recovery, until a replacement plays steadily. */
   const failedCandidates = useRef(new Set<string>())
   /** The last frame a healthy source showed, for aligning a switch away from a dead one. */
-  const lastFrame = useRef<{ source: Playback; position: number; frame: FrameSample } | undefined>(undefined)
+  const [sampler] = useState(createVideoSampler)
+  const lastFrame = useRef<Promise<{ source: Playback; position: number; frame: FrameSample } | undefined> | undefined>(undefined)
   /** Replaces the attached source's playback after it fails; set while a source is installed. */
   const failCurrent = useRef<(() => void) | undefined>(undefined)
   const [currentMedia, setCurrentMedia] = useState<Playback>()
@@ -307,7 +356,6 @@ function PlayerMedia({
   const volumeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const handoffTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const startupWatch = useRef<StartupWatchdog | null>(null)
-  const [quality, setQuality] = useState<Quality>(sessionPreferences.quality ?? state.settings.quality)
   const [speed, setSpeed] = useState<Speed>(activeSpeed.current)
   const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>(sessionPreferences.videoFitMode ?? 'contain')
   const [videoZoom, setVideoZoom] = useState(MIN_VIDEO_ZOOM)
@@ -321,8 +369,11 @@ function PlayerMedia({
     userRetry?: boolean
     retryFailure?: 'probe' | 'stall'
     from?: string
+    quality?: Quality
     failedCandidates?: string[]
   }>({ revision: 0, retry: false, manualSelection })
+  const quality = request.quality ?? sessionPreferences.quality ?? state.settings.quality
+  const switchFailure = request.from ? extra.lineSwitchFailed : request.quality ? extra.qualitySwitchFailed : undefined
   const requestMetric = useRef<ReturnType<typeof beginPlaybackMetric> | undefined>(undefined)
   const seekMetric = useRef<ReturnType<typeof beginPlaybackMetric> | undefined>(undefined)
   const playback = useRemote(() => {
@@ -336,7 +387,7 @@ function PlayerMedia({
       tryCooledLast, failedCandidates: request.failedCandidates,
     }) : window.panda.data.playback(item.id, requested, quality, episodeKey)
     return result.catch(error => { finish('failed'); throw error })
-  }, [item.id, requested, episodeKey, quality, request.revision], true, request.revision)
+  }, [item.id, requested, episodeKey, request.revision], true, request.revision)
   const [lines, setLines] = useState<PlaySources>()
   const [pendingLine, setPendingLine] = useState<string>()
   const [rejectedSwitch, setRejectedSwitch] = useState<{ revision: number; error: Error }>()
@@ -345,7 +396,7 @@ function PlayerMedia({
   const [askedAgain, setAskedAgain] = useState<number | null>(null)
   const retryingRequest = askedAgain === request.revision
   // A failed manual choice is the viewer's answer, not a failure to ask again by itself.
-  const manualFailed = Boolean(request.from && playback.error)
+  const manualFailed = Boolean(switchFailure && playback.error)
   const resolvingAgain = !manualFailed && Boolean(playback.error) && (retryingRequest || (!finalAnswer(playback.error) && resolveTries < RESOLVE_TRIES))
   useEffect(() => { sessionPreferences.observeDefaults(state.settings) }, [state.settings])
   useEffect(() => {
@@ -364,10 +415,15 @@ function PlayerMedia({
   const [waiting, setWaiting] = useState(true)
   const [ready, setReady] = useState(false)
   const [time, setTime] = useState<ClockState>({ position: 0, duration: 0, buffered: [] })
-  const [dragPosition, setDragPosition] = useState<number | null>(null)
+  const refreshClock = useRef<(() => void) | undefined>(undefined)
+  const [timelineDrag, setTimelineDrag] = useState<number | null>(null)
+  const [swipePreview, setSwipePreview] = useState<SwipePreview>()
+  const dragPosition = swipePreview?.position ?? timelineDrag
   const [hover, setHover] = useState(0)
   const [panelOpen, setPanelOpen] = useState(false)
-  const legacyPicker = typeof WeakRef === 'undefined'
+  const platform = window.panda?.app.platform ?? 'win32'
+  const mobile = isMobilePlatform(platform)
+  const inlinePicker = (embedded && platform === 'android') || typeof WeakRef === 'undefined'
   const pickerButton = useRef<HTMLButtonElement>(null)
   const [danmuOpen, setDanmuOpen] = useState(false)
   const [mediaInfoOpen, setMediaInfoOpen] = useState(false)
@@ -382,8 +438,9 @@ function PlayerMedia({
   const [danmuBlockInput, setDanmuBlockInput] = useState('')
   const [danmuQuery, setDanmuQuery] = useState<{ keyword?: string; candidateId?: string; revision: number }>({ revision: 0 })
   const [cancelled, setCancelled] = useState(false)
-  const [fullscreen, setFullscreen] = useState(false)
   const fullscreenView = useFullscreenLayout(fullscreen, fullscreenLayout)
+  const showClock = fullscreenView && state.settings.fullscreenClock !== 'off'
+  const locked = Boolean(fullscreen && fullscreenLocked)
   const [idle, setIdle] = useState(false)
   const [osd, setOsd] = useState<{ name: IconName; text: string } | null>(null)
   const [levels, setLevels] = useState<{ quality: Quality; index: number; bitrate: number }[]>([])
@@ -396,9 +453,14 @@ function PlayerMedia({
   const error = resolvingAgain || bridgingActiveLine || (manualFailed && sourceHealthy.current) ? null : switchError ?? playback.error
   const busy = (!bridgingActiveLine && playback.loading) || waiting || (resolvingAgain && !bridgingActiveLine)
   const reconnecting = request.retry && !request.userRetry && handoffPending.current
-  const hideControls = idle && !error && (!busy || reconnecting) && !casting
-  const latest = useRef({ item, episode, settings: state.settings, panelOpen, danmuOpen, mediaInfoOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting })
-  latest.current = { item, episode, settings: state.settings, panelOpen, danmuOpen, mediaInfoOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting }
+  const hideControls = locked || (idle && !error && (!busy || reconnecting) && !casting)
+  // The native window and the controls change size in separate frames. Resume
+  // the timeline at the actual media position once the new layout is ready.
+  // While a finger owns the preview the live clock must not overwrite it.
+  const suspendTimeline = hideControls || panelOpen || (mobile && (fullscreen !== fullscreenView || dragPosition !== null))
+  const snapshot = { item, episode, settings: state.settings, panelOpen, danmuOpen, mediaInfoOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, locked, casting, suspendTimeline, time }
+  const latest = useRef(snapshot)
+  latest.current = snapshot
   const [danmuLocal, setDanmuLocal] = useState<LocalDanmuSettings>(() => localDanmuFrom(state.settings))
   const danmuPending = useRef<Partial<Settings>>({})
   const danmuSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -416,43 +478,62 @@ function PlayerMedia({
   }, [dispatch])
   useEffect(() => {
     const v = video.current
-    if (!v || hideControls) return
+    if (!v || suspendTimeline) return
     let raf = 0
+    let timer = 0
+    let nextPaint = 0
     let lastSecond = -1
+    let lastRatio = -1
+    // The screen bounds work in both orientations without measuring the newly revealed controls.
+    const minStep = mobile ? 0.5 / Math.max(1, Math.max(screen.width, screen.height) * devicePixelRatio) : 0
     const sync = () => {
-      if (latest.current.dragPosition !== null) return
-      const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0
-      if (duration <= 0) return
-      const ratio = Math.max(0, Math.min(1, (v.currentTime || 0) / duration))
-      seekBar.current?.style.setProperty('--p-ratio', String(ratio))
-      seekBar.current?.style.setProperty('--p', `${ratio * 100}%`)
-      if (currentTimeLabel.current) currentTimeLabel.current.textContent = clock(v.currentTime || 0)
-      lastSecond = Math.floor(v.currentTime || 0)
-    }
-    const paint = () => {
-      raf = 0
-      if (!v.paused && !v.ended && !v.seeking && latest.current.dragPosition === null) {
-        const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0
-        if (duration > 0) {
-          const ratio = Math.max(0, Math.min(1, (v.currentTime || 0) / duration))
+      if (latest.current.dragPosition !== null || !Number.isFinite(v.duration) || v.duration <= 0) return
+      const position = v.currentTime || 0
+      const ratio = clamp(position / v.duration, 0, 1)
+      if (Math.abs(ratio - lastRatio) >= minStep) {
+        lastRatio = ratio
+        if (mobile) {
+          // Updating inherited properties on the whole bar also restyles every buffered range.
+          if (seekFill.current) seekFill.current.style.transform = `scaleX(${ratio})`
+          if (seekCursor.current) seekCursor.current.style.transform = `translateX(${ratio * 100}%)`
+        } else {
           seekBar.current?.style.setProperty('--p-ratio', String(ratio))
           seekBar.current?.style.setProperty('--p', `${ratio * 100}%`)
-          const second = Math.floor(v.currentTime || 0)
-          if (second !== lastSecond && currentTimeLabel.current) {
-            lastSecond = second
-            currentTimeLabel.current.textContent = clock(v.currentTime || 0)
-          }
         }
       }
-      raf = requestAnimationFrame(paint)
+      const second = Math.floor(position)
+      if (second !== lastSecond && currentTimeLabel.current) {
+        lastSecond = second
+        const label = clock(position)
+        if (currentTimeLabel.current.textContent !== label) currentTimeLabel.current.textContent = label
+      }
+    }
+    const paint = (now: number) => {
+      raf = 0
+      if (v.paused || v.ended) return
+      if (!v.seeking && now >= nextPaint) {
+        sync()
+        // Short clips move quickly. A feature-length video can take hundreds
+        // of milliseconds to move half a pixel, even on a high-DPI screen.
+        if (mobile && Number.isFinite(v.duration) && v.playbackRate > 0) {
+          const stepMs = Math.min(250, 1000 * minStep * v.duration / v.playbackRate)
+          if (stepMs > 50) {
+            timer = window.setTimeout(() => { timer = 0; start() }, stepMs)
+            return
+          }
+          nextPaint = now + 32
+        }
+      }
+      start()
     }
     const start = () => {
-      if (!raf) {
-        lastSecond = -1
+      if (!raf && !timer) {
         raf = requestAnimationFrame(paint)
       }
     }
     const stop = () => {
+      clearTimeout(timer)
+      timer = nextPaint = 0
       if (raf) {
         cancelAnimationFrame(raf)
         raf = 0
@@ -475,7 +556,7 @@ function PlayerMedia({
       v.removeEventListener('ended', onPause)
       v.removeEventListener('seeked', onSeeked)
     }
-  }, [hideControls])
+  }, [mobile, suspendTimeline])
   const danmuEnabled = danmuLocal.enabled
   const danmuOpacity = danmuLocal.opacity
   const danmuFontSize = danmuLocal.fontSize
@@ -484,12 +565,10 @@ function PlayerMedia({
   const danmuColorMode = danmuLocal.colorMode
   const danmuBlockWords = danmuLocal.blockWords
   const mini = Boolean(embedded && !fullscreenView)
-  const platform = window.panda?.app.platform ?? 'win32'
-  const mobile = isMobilePlatform(platform)
   const mobileWatch = embedded && mobile
   const mobileFullscreen = Boolean(mobileWatch && fullscreenView)
   const showExitFullscreen = fullscreen || mobileFullscreen
-  const activeFullscreenGestures = mobileFullscreen && fullscreen
+  const activeFullscreenGestures = mobileFullscreen && fullscreen && !locked
   const appleMobile = isAppleMobile(platform)
   const danmuOptions = useMemo(() => ({
     opacity: danmuOpacity,
@@ -500,16 +579,16 @@ function PlayerMedia({
     blockWords: danmuBlockWords,
   }), [danmuOpacity, danmuFontSize, danmuArea, danmuSpeed, danmuColorMode, danmuBlockWords])
   const blockedDanmuCount = useMemo(() => countBlockedDanmu(danmuData?.comments ?? [], danmuBlockWords), [danmuData?.comments, danmuBlockWords])
-  const episodeTitle = item.episodeTitles?.[episode - 1]
+  const episodeTitle = (item.danmuTitles ?? item.episodeTitles)?.[episode - 1]?.trim().slice(0, 120) || undefined
   const end = endPosition(currentMedia ?? {}, time.duration, state.settings)
   const upNext = !casting && time.duration > 0 ? upNextSeconds(time.position, end, { hasNext, autoNext: state.settings.autoNext, cancelled }) : null
   const choices = levels.length > 1 ? QUALITIES.filter(q => levels.some(level => level.quality === q)) : currentMedia?.qualities ?? []
   const level = muted ? 0 : volume
 
   const wake = () => {
-    if (!mounted.current) return
-    setIdle(false)
     clearTimeout(idleTimer.current)
+    if (!mounted.current || latest.current.locked) return
+    setIdle(false)
     if (latest.current.casting) return
     idleTimer.current = setTimeout(() => {
       const current = latest.current
@@ -591,13 +670,27 @@ function PlayerMedia({
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => document.removeEventListener('pointerdown', onPointerDown, true)
   }, [mediaInfoOpen])
+  // Timestamp the movement, not a later background, close or unmount flush.
+  const observeProgress = (position: number) => {
+    // Late catalogues can renumber the playing issue without reattaching the video.
+    const currentEpisode = latest.current.episode
+    const previous = observedProgress.current
+    if (previous?.episode !== currentEpisode || previous.position !== position) {
+      observedProgress.current = { episode: currentEpisode, position, at: Date.now() }
+    }
+  }
   const save = async (v = video.current, positionOverride?: number) => {
     if (!v || !started.current) return
     const current = latest.current
-    const entry = playbackHistory(item.id, current.episode, dlnaPosition.current ?? positionOverride ?? v.currentTime, v.duration, nextEpisode(current.item, current.episode), Date.now(), current.item.episodeKeys)
+    const position = dlnaPosition.current ?? positionOverride ?? v.currentTime
+    if (!v.paused || v.ended) observeProgress(position)
+    const observed = observedProgress.current
+    if (!observed || observed.episode !== current.episode) return
+    const entry = playbackHistory(item.id, current.episode, position, v.duration, nextEpisode(current.item, current.episode), observed.at, current.item.episodeKeys)
     if (!entry) return
     if (episodeKey && entry.episode === current.episode) entry.episodeKey = episodeKey
-    savingAt.current = Date.now()
+    entry.catalogue = catalogueHint(item)
+    savingAt.current = performance.now()
     try { await dispatch({ type: 'history:record', entry }) }
     catch (error) { if (mounted.current) notify(errorText(error)) }
   }
@@ -610,7 +703,7 @@ function PlayerMedia({
     const value = clamp(next)
     latest.current.volume = value; latest.current.muted = mute
     setVolumeState(value); setMuted(mute)
-    if (video.current) { video.current.volume = value; video.current.muted = mute }
+    if (video.current) { video.current.volume = value; video.current.muted = installed.current?.frame.active || mute }
     clearTimeout(volumeTimer.current)
     volumeTimer.current = setTimeout(() => void saveVolume(), 200)
     if (show) showOsd(volumeIcon(value, mute), Math.round((mute ? 0 : value) * 100) + '%')
@@ -627,8 +720,9 @@ function PlayerMedia({
   const captureFrame = (v = video.current) => {
     const source = activeSource.current
     if (!v || !source || !sourceHealthy.current) return
-    const frame = videoFrameSample(v)
-    if (frame.valid) lastFrame.current = { source, position: v.currentTime, frame }
+    const position = v.currentTime
+    const previous = lastFrame.current
+    lastFrame.current = sampler.sample(v).then(frame => frame.valid ? { source, position, frame } : previous)
   }
   const seekTo = (seconds: number) => {
     if (dlnaActive.current || dlnaConnecting.current) return
@@ -640,6 +734,7 @@ function PlayerMedia({
     seekMetric.current = beginPlaybackMetric('seek', { workId: item.id, episode, sourceKey: activeSource.current?.sourceKey })
     // A seek can arrive after metadata but before the candidate has shown its first frame.
     const position = clamp(seconds, 0, v.duration)
+    observeProgress(position)
     const media = installed.current
     if (media) { media.targetPosition = position; media.positionTries = 0 }
     v.currentTime = position
@@ -662,8 +757,9 @@ function PlayerMedia({
       return
     }
     if (v.ended) seekTo(0)
-    if (v.paused) {
+    if (v.paused || installed.current?.frame.active) {
       playRequested.current = true
+      installed.current?.frame.cancel(true)
       const fail = failCurrent.current
       void v.play().catch(reason => {
         if (reason.name !== 'NotAllowedError' && reason.name !== 'AbortError') fail?.()
@@ -671,6 +767,7 @@ function PlayerMedia({
     } else {
       playRequested.current = false
       v.pause()
+      if (started.current && !v.seeking) observeProgress(v.currentTime)
     }
     wake()
   }
@@ -732,9 +829,7 @@ function PlayerMedia({
     setRequest(value => ({ revision: value.revision + 1, retry: true, retainCurrent: automatic && canBridge && !failed,
       userRetry: !automatic, retryFailure: failure, failedCandidates: rejected }))
   }
-  const changeLine = (key: string) => {
-    const selected = lines?.manual ? lines.current : AUTO_LINE
-    if ((key === selected && !error && !pendingLine) || key === pendingLine) return
+  const requestSwitch = (choice: { from: string } | { quality: Quality }) => {
     failedCandidates.current.clear()
     pendingSwitch.current?.abort()
     bufferSamples.current = []
@@ -746,8 +841,13 @@ function PlayerMedia({
     bridgeActive.current = canBridge
     setWaiting(!canBridge); setReady(canBridge); setIdle(false)
     setResolveTries(0)
-    setPendingLine(key)
-    setRequest(value => ({ revision: value.revision + 1, retry: false, from: key }))
+    setPendingLine('from' in choice ? choice.from : undefined)
+    setRequest(value => ({ revision: value.revision + 1, retry: false, ...choice }))
+  }
+  const changeLine = (key: string) => {
+    const selected = lines?.manual ? lines.current : AUTO_LINE
+    if ((key === selected && !error && !pendingLine) || key === pendingLine) return
+    requestSwitch({ from: key })
   }
   const setDefaultLine = (key?: string) => {
     const next = key && key !== state.settings.defaultLine ? key : undefined
@@ -756,13 +856,17 @@ function PlayerMedia({
       .catch(error => notify(errorText(error)))
   }
   const changeQuality = (value: Quality) => {
-    pendingSwitch.current?.abort()
-    sessionPreferences.quality = value
     const target = qualityLevelIndex(levels, value)
-    setRequest(request => ({ revision: request.revision, retry: false }))
-    if (hls.current && target !== undefined && levels.length > 1) { hls.current.currentLevel = target; hls.current.autoLevelCapping = target; setActualQuality(value); setQuality(value); return }
-    keepPosition()
-    setQuality(value)
+    if (hls.current && target !== undefined && levels.length > 1) {
+      // The attached master already offers this level. Resolving again would
+      // discard the buffer and interrupt an unrelated line switch.
+      hls.current.currentLevel = target
+      hls.current.autoLevelCapping = target
+      sessionPreferences.quality = value
+      setActualQuality(value)
+      return
+    }
+    requestSwitch({ quality: value })
   }
   const changeSpeed = (value: Speed) => {
     sessionPreferences.speed = value
@@ -774,6 +878,9 @@ function PlayerMedia({
   }
   const toggleFullscreen = () => {
     void window.panda.window.fullscreen(!showExitFullscreen).catch(error => notify(errorText(error)))
+  }
+  const setLocked = (value: boolean) => {
+    void window.panda.window.setFullscreenLocked?.(value).catch(error => notify(errorText(error)))
   }
   const flushDanmuSettings = () => {
     clearTimeout(danmuSaveTimer.current)
@@ -854,7 +961,7 @@ function PlayerMedia({
   useEffect(() => {
     if (!playback.error || resolvingAgain) return
     if (notifiedSwitchFailure.current === request.revision) return
-    if (!bridgingActiveLine && !request.from) return
+    if (!bridgingActiveLine && !switchFailure) return
     notifiedSwitchFailure.current = request.revision
     handoffPending.current = false
     bridgeActive.current = false
@@ -862,15 +969,13 @@ function PlayerMedia({
     setWaiting(false)
     if (!sourceHealthy.current) return
     setReady(true)
-    if (request.from) notify(extra.lineSwitchFailed)
-  }, [bridgingActiveLine, playback.error, resolvingAgain, request.from, request.revision, notify])
+    if (switchFailure) notify(switchFailure)
+  }, [bridgingActiveLine, playback.error, resolvingAgain, switchFailure, request.revision, notify])
 
   useEffect(() => {
     mounted.current = true
     const playerRoot = root.current
     const removeFlush = window.panda.app.onBeforeClose(async () => { await controls.current.save(); await controls.current.saveVolume() })
-    const removeWindow = window.panda.window.subscribe(value => setFullscreen(value.fullscreen))
-    void window.panda.window.getState().then(value => setFullscreen(value.fullscreen)).catch(error => notify(errorText(error)))
     let lastXY = ''
     const move = (event: globalThis.PointerEvent) => {
       if (mobile && event.pointerType !== 'mouse') return
@@ -878,6 +983,13 @@ function PlayerMedia({
       if (xy !== lastXY) { lastXY = xy; controls.current.wake() }
     }
     const keyboard = (event: KeyboardEvent) => {
+      if (latest.current.locked) {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          dismissBackLayer()
+        }
+        return
+      }
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || latest.current.panelOpen || document.querySelector('.menu[data-open], .cast-dialog, .episode-sheet, .line-sheet')) return
       const target = event.target as HTMLElement
       if (event.key !== 'Escape' && target.closest('.danmu-pop, .player__info-pop')) return
@@ -930,9 +1042,10 @@ function PlayerMedia({
     controls.current.wake()
     return () => {
       mounted.current = false
-      removeFlush(); removeWindow()
+      removeFlush()
       document.removeEventListener('keydown', keyboard)
       playerRoot?.removeEventListener('pointermove', move)
+      if (seekDragFrame.current) cancelAnimationFrame(seekDragFrame.current)
       clearTimeout(idleTimer.current); clearTimeout(osdTimer.current); clearTimeout(volumeTimer.current); clearTimeout(handoffTimer.current)
       void controls.current.saveVolume()
       if (!embedded && !location.hash.startsWith('#/play/')) void window.panda.window.fullscreen(false)
@@ -946,25 +1059,30 @@ function PlayerMedia({
   useBackHandler(panelOpen, () => setPanelOpen(false))
 
   useEffect(() => {
-    if (!panelOpen || !legacyPicker) return
+    if (!panelOpen || !inlinePicker) return
     const current = panel.current?.querySelector<HTMLElement>('[data-current]') ?? panelClose.current
-    current?.focus()
-    return () => pickerButton.current?.focus()
-  }, [panelOpen, legacyPicker])
+    current?.focus({ preventScroll: true })
+    return () => pickerButton.current?.focus({ preventScroll: true })
+  }, [panelOpen, inlinePicker])
 
   useEffect(() => {
     if (casting) {
       setDanmuOpen(false)
       setSourceNotice(undefined)
     }
+    // Give the controls their full timeout after a slow rotation or CSS fallback.
     wake()
-  }, [panelOpen, danmuOpen, casting, fullscreen])
+  }, [panelOpen, danmuOpen, casting, fullscreen, fullscreenView, locked])
+
+  useEffect(() => {
+    if (mobile && !suspendTimeline) refreshClock.current?.()
+  }, [mobile, suspendTimeline])
 
   useEffect(() => {
     setDanmuData(null)
     setDanmuKeyword('')
     setDanmuQuery({ revision: 0 })
-  }, [item.id, episode])
+  }, [item.id, episode, episodeTitle])
 
   useEffect(() => {
     if ((!danmuEnabled && !danmuQuery.revision) || !window.panda?.danmu) {
@@ -1000,6 +1118,7 @@ function PlayerMedia({
     detachMedia.current = undefined
     installed.current = undefined
     activeSource.current = null
+    sampler.dispose()
   }, [])
 
   useEffect(() => {
@@ -1035,6 +1154,7 @@ function PlayerMedia({
           return { sourceKey, ...(measured ? { duration } : {}), durationSource, fingerprint }
         }
         const from = endpoint(fromKey, fromDuration, origin.durationSource, origin.manifestFingerprint)
+        const manualSwitch = Boolean(pendingLine && request.from === pendingLine && originAttached)
         // A seek during frame verification invalidates the old anchor. The old media
         // stays attached and retains its clock, event handlers and playback intent.
         alignment: for (;;) {
@@ -1042,58 +1162,56 @@ function PlayerMedia({
           if (v.seeking && sourceHealthy.current) await waitForSeek(v, signal)
           // Only a source that is still healthy can be sampled now; a failed one supplies
           // the frame it decoded last, together with the position that frame belongs to.
-          const anchor = !sourceHealthy.current && lastFrame.current?.source === origin ? lastFrame.current : undefined
           const revision = seekRevision.current
+          const saved = !sourceHealthy.current ? await lastFrame.current : undefined
+          checkAbort(signal)
+          if (revision !== seekRevision.current) continue alignment
+          const anchor = saved?.source === origin ? saved : undefined
           const position = anchor?.position ?? (originAttached ? v.currentTime : retryPosition.current ?? 0)
-          let toDuration = source.duration
-          let toSource = source.durationSource
-          let decodedDuration: number | undefined
-          for (let pass = 0; ; pass++) {
-            const input = {
-              workId: item.id, episode, position,
-              from,
-              to: endpoint(source.sourceKey, toDuration, toSource, source.manifestFingerprint),
-              capability: 'frames' as const,
-              elapsedMs: 0,
-            }
-            let verdict = await window.panda.data.align(input)
-            checkAbort(signal)
-            if (revision !== seekRevision.current) continue alignment
-            if (verdict.candidateOffsets?.length) {
-              const frame = anchor?.frame ?? (originAttached ? videoFrameSample(v) : undefined)
-              if (!frame || (!frame.valid && !manualBuiltin)) throw new Error('frames-unavailable')
-              const samplePosition = anchor?.position ?? v.currentTime
-              const measured = await scorePlaybackOffsets(source, samplePosition,
-                verdict.candidateOffsets.slice(0, rules.alignment.sampleLimit), frame, rules.alignment.frameBudgetMs, START_MS, signal, nativeHls,
-                rules.alignment.similarityThreshold)
-              checkAbort(signal)
-              if (revision !== seekRevision.current) continue alignment
-              decodedDuration = measured.decodedDuration
-              verdict = await window.panda.data.align({ ...input, position: samplePosition, samples: measured.samples, elapsedMs: measured.elapsedMs })
-            }
-            // A line without a declared duration (usually MP4) only reveals its length
-            // after sampling. Retry once with that measurement so a duration-derived
-            // offset (for example an ad-prefixed third-party cut) is sampled too.
-            if (pass === 0 && verdict.reason === 'no-match' && (toDuration === undefined || toSource === 'missing') &&
-                decodedDuration !== undefined && Number.isFinite(decodedDuration) && decodedDuration > 0 && from.duration !== undefined) {
-              toDuration = decodedDuration
-              toSource = 'media-element'
-              continue
-            }
-            checkAbort(signal)
-            if (revision !== seekRevision.current) continue alignment
-            const manualSwitch = Boolean(pendingLine && request.from === pendingLine && originAttached)
-            // An explicit line switch keeps the clock when the rules judged both durations
-            // consistent but frame samples found no match (watermarks, inserted ads or
-            // re-encoded cuts). Different-length cuts still fail the duration judge.
-            const accepted = manualSwitchOffset(verdict, manualBuiltin, manualSwitch, fromDuration, decodedDuration, rules.alignment)
-            recordPlaybackMetric({ stage: 'alignment', outcome: accepted !== undefined ? 'ready' : 'rejected',
-              at: Date.now(), elapsedMs: verdict.elapsedMs, workId: item.id, episode, sourceKey: source.sourceKey,
-              reason: accepted === undefined ? verdict.reason : undefined, offsetSeconds: accepted, fromDuration, toDuration: decodedDuration ?? toDuration })
-            if (accepted === undefined) throw new Error(verdict.reason ?? 'no-match')
-            offset = accepted
-            break alignment
+          const input = {
+            workId: item.id, episode, position,
+            from,
+            to: endpoint(source.sourceKey, source.duration, source.durationSource, source.manifestFingerprint),
+            capability: 'frames' as const,
+            elapsedMs: 0,
           }
+          let verdict = await window.panda.data.align(input)
+          checkAbort(signal)
+          if (revision !== seekRevision.current) continue alignment
+          let decodedDuration: number | undefined
+          while (verdict.candidateOffsets?.length) {
+            const samplePosition = anchor?.position ?? v.currentTime
+            const frame = anchor?.frame ?? (originAttached ? await sampler.sample(v) : undefined)
+            checkAbort(signal)
+            if (revision !== seekRevision.current) continue alignment
+            if (!frame || (!frame.valid && !manualBuiltin)) throw new Error('frames-unavailable')
+            const measured = await scorePlaybackOffsets(source, samplePosition,
+              verdict.candidateOffsets.slice(0, rules.alignment.sampleLimit), frame, rules.alignment.frameBudgetMs, START_MS, signal, nativeHls,
+              rules.alignment.similarityThreshold, sampler.sample)
+            checkAbort(signal)
+            if (revision !== seekRevision.current) continue alignment
+            decodedDuration = measured.decodedDuration
+            // Always judge the decoded MP4 duration, even if the two cuts share an identical intro.
+            const learnedDuration = input.to.duration === undefined && from.duration !== undefined &&
+              decodedDuration !== undefined && Number.isFinite(decodedDuration) && decodedDuration > 0
+            const retryWithOffsets = learnedDuration && decodedDuration !== from.duration
+            if (learnedDuration) input.to = endpoint(source.sourceKey, decodedDuration, 'media-element', source.manifestFingerprint)
+            verdict = await window.panda.data.align({ ...input, position: samplePosition, samples: measured.samples, elapsedMs: measured.elapsedMs },
+              retryWithOffsets ? 'probe' : manualSwitch ? 'manual' : undefined)
+            checkAbort(signal)
+            if (revision !== seekRevision.current) continue alignment
+            if (!retryWithOffsets || verdict.reason !== 'no-match') break
+          }
+          // An explicit line switch keeps the clock when the rules judged both durations
+          // consistent but frame samples found no match (watermarks, inserted ads or
+          // re-encoded cuts). Different-length cuts still fail the duration judge.
+          const accepted = manualSwitchOffset(verdict, manualBuiltin, manualSwitch, fromDuration, decodedDuration, rules.alignment)
+          recordPlaybackMetric({ stage: 'alignment', outcome: accepted !== undefined ? 'ready' : 'rejected',
+            at: Date.now(), elapsedMs: verdict.elapsedMs, workId: item.id, episode, sourceKey: source.sourceKey,
+            reason: accepted === undefined ? verdict.reason : undefined, offsetSeconds: accepted, fromDuration, toDuration: decodedDuration ?? input.to.duration })
+          if (accepted === undefined) throw new Error(verdict.reason ?? 'no-match')
+          offset = accepted
+          break alignment
         }
       }
       const Hls = source.format === 'hls' && !nativeHls ? (await import('hls.js')).default : undefined
@@ -1109,11 +1227,12 @@ function PlayerMedia({
       }
       if (sourceHealthy.current) { captureFrame(v); keepPosition() }
       const position = retryPosition.current
-      const startAt = position === null ? resumePosition(initialHistory.current, episode, episodeKey) || startPosition(source, latest.current.settings)
+      const startAt = position === null ? resumePosition(initialHistory, episode, episodeKey) || startPosition(source, latest.current.settings)
         : Math.max(0, position + offset)
       retryPosition.current ??= startAt
       detachMedia.current?.()
-      const media = { source, offset, targetPosition: startAt, positionTries: 0 }
+      const pausedFrame = new PausedFrameLoader(v, () => latest.current.muted)
+      const media = { source, offset, targetPosition: startAt, positionTries: 0, frame: pausedFrame }
       installed.current = media
       const finishRequest = requestMetric.current
       const finishFrame = beginPlaybackMetric('first-frame', { workId: item.id, episode, sourceKey: source.sourceKey, format: source.format })
@@ -1140,12 +1259,29 @@ function PlayerMedia({
       const alive = () => { progressAt = Date.now() }
       const listeners: Array<[string, EventListener]> = []
       const on = (name: string, listener: () => void) => { v.addEventListener(name, listener); listeners.push([name, listener]) }
+      // seeked, canplay and playing can all describe the same first picture.
+      // Let it reach the compositor before reading pixels for a future recovery.
+      let anchorFrame = 0
+      const scheduleAnchor = () => {
+        if (anchorFrame) return
+        anchorFrame = requestAnimationFrame(() => {
+          anchorFrame = requestAnimationFrame(() => {
+            anchorFrame = 0
+            if (active && !failed && sourceStarted) captureFrame(v)
+          })
+        })
+      }
       let address = source.url
       let reattaching = false
       let reattachTimeout: ReturnType<typeof setTimeout> | undefined
+      const seekCheck = new StartupSeekCheck()
+      let seekAfterDecode = false
       // Both a new AirPlay URL and a decoder reset can emit a synthetic pause
       // and reset the element clock. Keep the requested position until a frame arrives.
       const beginReattach = () => {
+        seekCheck.cancel()
+        pausedFrame.cancel()
+        seekAfterDecode = false
         reattaching = true
         positioned = false
         sourceStarted = false
@@ -1161,7 +1297,10 @@ function PlayerMedia({
         if (address === url) return true
         if (!reattaching) {
           media.targetPosition = v.currentTime
-          playRequested.current = !v.paused
+          // Source replacement can clear the media element's paused flag while
+          // an AirPlay relay is being dismissed. Preserve the playback intent
+          // captured before the first relay attach.
+          if (address === source.url) playRequested.current = !v.paused
         }
         beginReattach()
         address = url
@@ -1171,11 +1310,19 @@ function PlayerMedia({
       }
       if (appleMobile && !Hls) changeAirPlayAddress.current = changeAddress
       const refresh = () => {
-        if (!active || reattaching) return
+        // Skip hidden controls only. Playback, saving and autoplay still use the video clock.
+        if (!active || reattaching || latest.current.locked) return
         const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0
         if (handoffPending.current && !sourceStarted) return
-        setTime({ position: v.currentTime || 0, duration, buffered: bufferedRanges(v.buffered, duration) })
+        const position = v.currentTime || 0
+        const buffered = bufferedRanges(v.buffered, duration)
+        // Several decoder events can report the same frame and buffered ranges.
+        setTime(previous => previous.position === position && previous.duration === duration &&
+          previous.buffered.length === buffered.length && buffered.every((range, index) =>
+            range.start === previous.buffered[index].start && range.end === previous.buffered[index].end)
+          ? previous : { position, duration, buffered })
       }
+      refreshClock.current = refresh
       const fail = () => {
         if (!active || failed) return
         if (dlnaActive.current || dlnaConnecting.current) return
@@ -1185,6 +1332,8 @@ function PlayerMedia({
           return
         }
         failed = true
+        pausedFrame.cancel()
+        seekMetric.current?.('failed'); seekMetric.current = undefined
         finishRequest?.('failed', { sourceKey: source.sourceKey, format: source.format })
         finishFrame('failed')
         setSourceNotice(undefined)
@@ -1193,6 +1342,13 @@ function PlayerMedia({
         sourceHealthy.current = false
         v.pause()
         retry(true, started.current ? 'stall' : 'probe', source)
+        // After a failed decoder reset, hls.js can reattach on sourceclose.
+        // Its seeks would invalidate the fallback's frame alignment on every
+        // attempt. Release it once the frame and resume point have been saved.
+        if (recovered && hls.current) {
+          detachMedia.current?.()
+          detachMedia.current = undefined
+        }
       }
       const recoverHls = () => {
         if (!active || failed || dlnaActive.current || dlnaConnecting.current) return
@@ -1231,9 +1387,19 @@ function PlayerMedia({
           positioned = true
           // hls.js has already started there; a file is moved to it here.
           const target = clamp(media.targetPosition, 0, Math.max(0, v.duration - 0.1))
-          if (target > 0 && (reattaching || Math.abs(v.currentTime - target) > (v.paused ? 0.1 : 1))) v.currentTime = target
+          if (target > 0 && (reattaching || Math.abs(v.currentTime - target) > (v.paused ? 0.1 : 1))) {
+            // A paused iPhone can leave seeking true forever if the first seek
+            // runs before WebKit has decoded any data from the new source.
+            seekAfterDecode = appleMobile && !Hls && !reattaching && !playRequested.current &&
+              v.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
+            if (!seekAfterDecode) v.currentTime = target
+          }
         }
         refresh()
+        if (appleMobile && !Hls && !playRequested.current && !reattaching) {
+          pausedFrame.schedule(() => active && !failed && !sourceStarted && !playRequested.current &&
+            !dlnaActive.current && !dlnaConnecting.current, START_MS, fail)
+        }
         if (playRequested.current) void v.play().catch(error => {
           if (error.name === 'NotAllowedError') {
             if (!reattaching) sourceStarted = true
@@ -1241,22 +1407,41 @@ function PlayerMedia({
           } else if (error.name !== 'AbortError') fail()
         })
       })
-      on('durationchange', refresh); on('progress', refresh)
+      on('durationchange', refresh)
+      on('progress', () => {
+        // WebKit continues reporting buffered data even with the timeline off screen.
+        if (!mobile || !latest.current.suspendTimeline) refresh()
+      })
       on('play', () => {
-        if (v.paused) return
+        if (v.paused || pausedFrame.active) return
         startup.setEnabled(playRequested.current); setPaused(false)
         if (!handoffPending.current || !request.retry || request.userRetry) wake()
       })
-      const takeOver = () => {
+      const takeOver = (rechecked = false): boolean => {
         if (!active || failed || !positioned || v.seeking || v.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false
+        pausedFrame.cancel(playRequested.current)
         const target = clamp(media.targetPosition, 0, Math.max(0, v.duration - 0.1))
-        if (!sourceStarted && needsStartupSeek(v.currentTime, target, source.format, { initial: !origin, appleMobile, reattaching, paused: v.paused })) {
-          // WebKit can emit seeked with the old clock while loading a paused replacement.
-          // Confirm its timeline before releasing the last source's frame or reporting success.
+        if (seekAfterDecode) {
+          seekAfterDecode = false
+          v.currentTime = target
+          return false
+        }
+        const needsSeek = !sourceStarted && needsStartupSeek(v.currentTime, target, source.format,
+          { initial: !origin, appleMobile, reattaching, paused: v.paused })
+        // WebKit can briefly report the target at seeked and revert to zero at canplay.
+        const pausedSeek = !sourceStarted && !playRequested.current && target > 0
+        if (appleMobile && !rechecked && (needsSeek || pausedSeek)) {
+          seekCheck.schedule(media.positionTries, () => {
+            if (takeOver(true)) { finishBuffering(); refresh() }
+          }, pausedSeek)
+          return false
+        }
+        if (needsSeek) {
           if (++media.positionTries > 3) fail()
           else v.currentTime = target
           return false
         }
+        seekCheck.cancel()
         if (reattaching) {
           clearTimeout(reattachTimeout)
           reattaching = false
@@ -1266,6 +1451,7 @@ function PlayerMedia({
         }
         finishFrame('ready')
         finishRequest?.('ready', { sourceKey: source.sourceKey, format: source.format })
+        if (!started.current && !signal.aborted && request.quality) sessionPreferences.quality = request.quality
         if (!started.current && !signal.aborted && pendingLine && request.from === pendingLine) {
           setPendingLine(undefined)
           showOsd('check', extra.lineSwitched)
@@ -1274,15 +1460,22 @@ function PlayerMedia({
         if (!started.current && source.lineKey) {
           void window.panda.data.confirmPlayback(item.id, requested, source.lineKey, episodeKey).catch(() => {})
         }
+        const firstPicture = !started.current
         sourceStarted = true; started.current = true; activeSource.current = source; sourceHealthy.current = true
-        captureFrame(v)
+        scheduleAnchor()
         bufferScene.current = 'playing'; bufferSamples.current = []
+        // The old line also emits playing after a seek or a stall while its
+        // replacement is probing. Only a newly installed line owns the handoff.
+        if (!firstPicture) return true
         handoffPending.current = false
         bridgeActive.current = false
         if (handoff.current?.hasAttribute('data-visible')) {
           handoff.current?.removeAttribute('data-visible')
           clearTimeout(handoffTimer.current)
-          handoffTimer.current = setTimeout(() => { if (!handoff.current?.hasAttribute('data-visible')) handoff.current?.removeAttribute('src') }, 240)
+          handoffTimer.current = setTimeout(() => {
+            const canvas = handoff.current
+            if (canvas && !canvas.hasAttribute('data-visible')) canvas.width = canvas.height = 0
+          }, 240)
         }
         return true
       }
@@ -1291,7 +1484,14 @@ function PlayerMedia({
         waitingAt = undefined
         setWaiting(false)
       }
+      on('loadeddata', () => {
+        if ((seekAfterDecode || pausedFrame.active) && takeOver()) { finishBuffering(); refresh() }
+      })
       on('playing', () => {
+        if (!playRequested.current && appleMobile) {
+          if (takeOver()) { finishBuffering(); refresh() }
+          return
+        }
         const reconnected = !sourceStarted && request.retry && !request.userRetry && handoffPending.current
         if (!takeOver()) return
         finishBuffering()
@@ -1310,6 +1510,7 @@ function PlayerMedia({
       })
       on('pause', () => {
         if (reattaching || failed) return
+        if (sourceStarted && !v.seeking) observeProgress(dlnaPosition.current ?? v.currentTime)
         recoveryProgressFrom = undefined
         startup.setEnabled(false); frameState = createFrameRateState(); setPaused(true); setWaiting(false); setIdle(false); refresh(); void save()
       })
@@ -1324,33 +1525,46 @@ function PlayerMedia({
       })
       on('seeked', () => {
         // A playing event can arrive during the initial seek; finish takeover once it settles.
-        if (!sourceStarted) takeOver()
+        if (!sourceStarted && !takeOver() && appleMobile) return
         if (reattaching) return
         seekMetric.current?.('ready'); seekMetric.current = undefined
         frameState = createFrameRateState(); finishBuffering(); bufferScene.current = 'seek'; refresh(); void save()
       })
       on('canplay', () => {
-        if (!sourceStarted) takeOver()
+        if (!sourceStarted && !takeOver() && appleMobile) return
         if (reattaching) return
         frameState = createFrameRateState(); setWaiting(false); refresh()
         if (!playRequested.current && !v.seeking) setPaused(true)
       })
       on('timeupdate', () => {
         if (reattaching) return
+        if (sourceStarted && !v.paused && !v.seeking) observeProgress(v.currentTime)
         // WebKit can resume after a rate change without a matching playing event.
         // Confirm forward progress on the decoded source before hiding the spinner.
         if (waitingAt !== undefined && sourceStarted && !v.paused && !v.seeking &&
           v.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && v.currentTime > waitingAt + 0.05) finishBuffering()
-        refresh()
         const current = latest.current
-        // The next episode's source is chosen before this one ends, so it starts without a wait.
         const following = nextEpisode(current.item, current.episode)
+        // Preloading can cover an entire short episode. Only render an idle mobile
+        // player when a visible cue changes, independently of that preload window.
+        if (!mobile) refresh()
+        else if (!current.locked) {
+          const previous = current.time.position
+          const position = v.currentTime
+          const end = endPosition(source, v.duration, current.settings)
+          const options = { hasNext: following !== undefined, autoNext: current.settings.autoNext, cancelled: current.cancelled }
+          if ((!current.suspendTimeline && Math.floor(previous) !== Math.floor(position)) ||
+            (Number.isFinite(v.duration) && current.time.duration !== v.duration) ||
+            showSkipIntro(previous, source, current.settings) !== showSkipIntro(position, source, current.settings) ||
+            upNextSeconds(previous, end, options) !== upNextSeconds(position, end, options)) refresh()
+        }
+        // The next episode's source is chosen before this one ends, so it starts without a wait.
         if (following !== undefined && prepared.current !== following && v.duration > 0 && v.duration - v.currentTime <= PREPARE_NEXT_SECONDS) {
           prepared.current = following
           void window.panda.data.playback(item.id, following, sessionPreferences.wantedQuality(current.settings), current.item.episodeKeys?.[following - 1]).catch(() => {})
         }
         if (!v.paused && current.settings.skipIntro && source.intro && v.currentTime >= source.intro.start && v.currentTime < source.intro.end) v.currentTime = Math.min(source.intro.end, v.duration)
-        if (started.current && Date.now() - savingAt.current >= HISTORY_SAVE_SECONDS * 1000) { captureFrame(v); void save() }
+        if (started.current && performance.now() - savingAt.current >= HISTORY_SAVE_SECONDS * 1000) { scheduleAnchor(); void save() }
         if (!v.paused && !v.seeking && current.settings.skipIntro && source.outro !== undefined && v.currentTime >= source.outro && v.currentTime < v.duration) {
           if (current.settings.autoNext && !current.cancelled && following !== undefined) advanceEpisode(false)
           else v.currentTime = v.duration
@@ -1407,7 +1621,7 @@ function PlayerMedia({
         instance.on(Hls.Events.MANIFEST_PARSED, (_event, manifest) => {
           const actual = manifest.levels.flatMap((level, index) => { const quality = resolutionQuality(level.width, level.height); return quality ? [{ quality, index, bitrate: level.bitrate }] : [] })
           setLevels(actual)
-          const preferred = qualityLevelIndex(actual, sessionPreferences.quality ?? quality)
+          const preferred = qualityLevelIndex(actual, request.quality ?? sessionPreferences.quality ?? quality)
           if (preferred !== undefined) { instance.currentLevel = preferred; instance.autoLevelCapping = preferred }
         })
         instance.on(Hls.Events.LEVEL_SWITCHED, (_event, event) => {
@@ -1439,15 +1653,19 @@ function PlayerMedia({
           healthPlaySeconds = 0; healthStallSeconds = 0
           void window.panda.sources.observe(source.sourceKey, play, stall).catch(() => {})
         }
-        if (v.paused || v.ended || v.seeking || latest.current.error) {
+        const rules = playbackRules.current
+        const stallMs = (rules?.buffer.stallPositionSec ?? STALL_MS / 1000) * 1000
+        const watch = latest.current.error ? 'idle' : playbackWatch(v, sourceStarted, now - progressAt, stallMs)
+        if (watch !== 'sample') {
           recoveryProgressFrom = undefined
           bufferSamples.current = []
-          lastPosition = v.currentTime; alive(); return
+          if (watch === 'idle') { lastPosition = v.currentTime; alive() }
+          if (watch === 'timeout') fail()
+          return
         }
         const previousPosition = lastPosition
         const advanced = playbackProgress(previousPosition, v.currentTime, v.seeking)
         if (advanced !== undefined) { lastPosition = advanced; alive() }
-        const rules = playbackRules.current
         // A decoded frame alone does not finish recovery: the replacement must keep advancing.
         if ((recovered || failedCandidates.current.size) && sourceHealthy.current && waitingAt === undefined && lastPosition > previousPosition) {
           recoveryProgressFrom ??= lastPosition
@@ -1476,7 +1694,7 @@ function PlayerMedia({
             return
           }
         }
-        if (sourceStarted && now - progressAt > (rules?.buffer.stallPositionSec ?? STALL_MS / 1000) * 1000) { alive(); fail() }
+        if (sourceStarted && now - progressAt > stallMs) { alive(); fail() }
       }, 1000)
       const frameMonitor = setInterval(() => {
         if (!active || address !== source.url || v.playbackRate !== activeSpeed.current || v.paused || v.ended || v.seeking || v.readyState < 2) { frameState = createFrameRateState(); return }
@@ -1495,8 +1713,12 @@ function PlayerMedia({
         } catch { frameState = createFrameRateState() }
       }, 2000)
       detachMedia.current = () => {
+        seekMetric.current?.('cancelled'); seekMetric.current = undefined
         finishFrame('cancelled'); finishStall?.('cancelled')
         active = false; startup.finish(); clearInterval(watchdog); clearInterval(frameMonitor)
+        seekCheck.cancel()
+        pausedFrame.cancel()
+        cancelAnimationFrame(anchorFrame)
         clearTimeout(reattachTimeout)
         if (changeAirPlayAddress.current === changeAddress) changeAirPlayAddress.current = undefined
         if (failCurrent.current === fail) failCurrent.current = undefined
@@ -1508,15 +1730,19 @@ function PlayerMedia({
         if (handoffPending.current && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && handoff.current) {
           clearTimeout(handoffTimer.current)
           try {
-            const canvas = document.createElement('canvas')
+            // Keep the decoded pixels on screen without a synchronous JPEG round trip.
+            const canvas = handoff.current
             const scale = Math.min(1, 1280 / v.videoWidth, 720 / v.videoHeight)
             canvas.width = Math.max(1, Math.floor(v.videoWidth * scale))
             canvas.height = Math.max(1, Math.floor(v.videoHeight * scale))
-            canvas.getContext('2d')?.drawImage(v, 0, 0, canvas.width, canvas.height)
-            handoff.current.src = canvas.toDataURL('image/jpeg', 0.78)
-            handoff.current.setAttribute('data-visible', '')
+            const context = canvas.getContext('2d')
+            if (context) {
+              context.drawImage(v, 0, 0, canvas.width, canvas.height)
+              canvas.setAttribute('data-visible', '')
+            }
           } catch { /* Some streams forbid snapshots; a failed capture does not interrupt playback. */ }
         }
+        if (refreshClock.current === refresh) refreshClock.current = undefined
         listeners.forEach(([name, listener]) => v.removeEventListener(name, listener))
         hls.current?.destroy(); hls.current = null
         v.pause(); v.removeAttribute('src'); v.load()
@@ -1536,7 +1762,7 @@ function PlayerMedia({
       setWaiting(false)
       if (sourceHealthy.current) {
         setPendingLine(undefined); setReady(true)
-        if (request.from) notify(extra.lineSwitchFailed)
+        if (switchFailure) notify(switchFailure)
       }
       else if (request.from) {
         setPendingLine(undefined)
@@ -1614,16 +1840,17 @@ function PlayerMedia({
     clearTimeout(idleTimer.current)
     setIdle(true)
   }
+  const gesturesEnabled = activeFullscreenGestures && ready && !casting && !danmuOpen && !panelOpen && !error
   const gestures = usePlayerGestures({
-    video, idle: hideControls, enabled: activeFullscreenGestures && ready && !casting && !danmuOpen && !panelOpen && !error,
-    zoomEnabled: activeFullscreenGestures && ready && !casting && !danmuOpen && !panelOpen && !error,
+    video, idle: hideControls, enabled: gesturesEnabled, zoomEnabled: gesturesEnabled,
     currentZoom: currentEffectiveZoom,
-    onToggle: play, onSeek: seekTo, onReveal: wake, onHide: hide,
+    onToggle: play, onPreview: setSwipePreview, onSeek: seekTo, onReveal: wake, onHide: hide,
     onPinchChange: target => applyPinch(target, false),
     onPinchEnd: target => applyPinch(target, true),
   })
   const legacyTouch = mobile && typeof window.PointerEvent === 'undefined'
   const onVideoClick = (event: React.MouseEvent<HTMLVideoElement>) => {
+    if (locked) return
     // Releasing a fullscreen hold after Back can still synthesize a click on
     // the same video element, now inline. Only accept a tap begun inline.
     const inlineTap = inlinePress.current || event.detail === 0
@@ -1635,10 +1862,18 @@ function PlayerMedia({
       else hide()
     }
   }
-  const position = gestures.preview?.position ?? dragPosition ?? time.position
+  const position = dragPosition ?? time.position
+  const progress = time.duration ? clamp(position / time.duration, 0, 1) : 0
 
   const ratio = (event: React.MouseEvent<HTMLElement>) => {
     return clamp(playerPointerRatio(event.currentTarget, event.clientX, event.clientY))
+  }
+  const endTimelineDrag = () => {
+    seekDragging.current = false
+    if (seekDragFrame.current) cancelAnimationFrame(seekDragFrame.current)
+    seekDragFrame.current = 0
+    seekDragPending.current = null
+    setTimelineDrag(null)
   }
   const Shell = embedded ? 'div' : 'main'
   const danmuPanel = danmuOpen ? <div className="danmu-pop" role="region" aria-label={extra.danmuSettings} data-embedded={dataAttr(embedded)} data-fullscreen={dataAttr(fullscreenView)}>
@@ -1711,7 +1946,8 @@ function PlayerMedia({
       <button type="submit" className="btn btn--sm btn--primary">{extra.danmuRematch}</button>
     </form>
   </div> : null
-  const appHost = embedded ? ((root.current?.closest('.app') as HTMLElement | null) ?? document.body) : null
+  const appHost = embedded ? ((root.current?.closest('.mobile-watch[data-rotate-player][data-fullscreen]') as HTMLElement | null)
+    ?? (root.current?.closest('.app') as HTMLElement | null) ?? document.body) : null
   const defaultLine = state.settings.defaultLine || undefined
   const lineItems = lines?.list.map(entry => ({ value: entry.key, label: entry.name })) ?? []
   const currentLine = lines?.list.find(entry => entry.key === lines.current)
@@ -1793,15 +2029,15 @@ function PlayerMedia({
     if (embedded && onSelectEpisode) onSelectEpisode(ep, key)
     else if (ep !== episode || key !== episodeKey) go(episodePath(item.id, ep, key), { replace: true })
   }
-  return <Dialog.Root open={!legacyPicker && panelOpen} onOpenChange={legacyPicker ? undefined : setPanelOpen}><Shell className="player" ref={root} data-embedded={dataAttr(embedded)} data-mini={dataAttr(mini)} data-paused={dataAttr(paused)} data-waiting={dataAttr(busy && !error)} data-error={dataAttr(error)} data-casting={dataAttr(casting)} data-idle={dataAttr(hideControls)}
-    data-up-next={dataAttr(mini && upNext !== null && !panelOpen)}
-    data-choosing-episode={dataAttr(mobile && panelOpen)} data-gesturing={dataAttr(mobile && (gestures.boosting || gestures.preview || gestures.zooming || dragPosition !== null))}
+  return <Dialog.Root open={!inlinePicker && panelOpen} onOpenChange={inlinePicker ? undefined : setPanelOpen}><Shell className="player" ref={root} data-embedded={dataAttr(embedded)} data-mini={dataAttr(mini)} data-paused={dataAttr(paused)} data-waiting={dataAttr(busy && !error)} data-error={dataAttr(error)} data-casting={dataAttr(casting)} data-idle={dataAttr(hideControls)}
+    data-locked={dataAttr(locked)} data-up-next={dataAttr(mini && upNext !== null && !panelOpen)}
+    data-choosing-episode={dataAttr(mobile && panelOpen)} data-gesturing={dataAttr(mobile && (gestures.boosting || gestures.zooming || dragPosition !== null))}
     onPointerDown={mobile ? undefined : wake} onFocus={wake} onKeyDown={wake}>
     <video className="player__video" ref={video} style={frameStyle} playsInline preload="auto" crossOrigin="anonymous" poster={embedded ? undefined : (item.backdrop ?? undefined)}
       onPointerDownCapture={() => { inlinePress.current = mini }}
       {...(activeFullscreenGestures ? gestures.handlers : {})} onContextMenu={mobile ? event => event.preventDefault() : undefined}
       onClick={onVideoClick} onDoubleClick={mobile ? undefined : toggleFullscreen} />
-    <img className="player__handoff" ref={handoff} style={frameStyle} alt="" aria-hidden="true" />
+    <canvas className="player__handoff" ref={handoff} style={frameStyle} width={0} height={0} aria-hidden="true" />
     {mobileError && <MediaImage className="player__error-art" src={item.backdrop ?? item.poster} />}
     {mobile && shade}
     <DanmuOverlay videoRef={video} comments={danmuData?.comments} enabled={danmuEnabled && !error && !casting} options={danmuOptions} mobile={mobile} mini={mini} avoidNotice={showingSourceNotice} />
@@ -1814,39 +2050,41 @@ function PlayerMedia({
         </div>
       </div>
     </div>}
-    <header className="player__top" inert={hideControls} onPointerDown={mobile ? wake : undefined}>
+    <header className="player__top" data-clock={dataAttr(showClock)} inert={hideControls || panelOpen} onPointerDown={mobile ? wake : undefined}>
       <IconButton name="arrow-left" className="icon-btn--lg" label={fullscreen && embedded ? t.player.exitFullscreen : t.action.back} shortcut={mobileFullscreen ? undefined : 'Esc'} onClick={leave} />
       <div className="player__heading"><span className="player__title" role="heading" aria-level={1} title={item.title}>{item.title}</span>{episodeHeading(item, episode) && <span className="player__ep">{episodeHeading(item, episode)}</span>}</div>
       {cast?.kind === 'dlna' && currentMedia && <DlnaCasting key={`${episode}:${currentMedia.url}`} bridge={cast} media={currentMedia} video={video} player={root} enabled={ready && !error} title={[item.title, episodeHeading(item, episode)].filter(Boolean).join(' · ')} notify={notify}
         onConnecting={value => { dlnaConnecting.current = value }} onStart={startCast} onPosition={value => {
           dlnaPosition.current = value
-          if (Date.now() - savingAt.current >= HISTORY_SAVE_SECONDS * 1000) void save()
+          observeProgress(value)
+          if (performance.now() - savingAt.current >= HISTORY_SAVE_SECONDS * 1000) void save()
         }} onEnd={endCast} />}
       {cast?.kind === 'airplay' && currentMedia && <AirPlayCasting key={`${episode}:${currentMedia.url}`} bridge={cast} media={currentMedia} video={video} player={root} enabled={ready && !error && Boolean(changeAirPlayAddress.current)} notify={notify}
         position={time.position} duration={time.duration} paused={paused} failed={airPlayFailed || Boolean(error)}
         onActive={setCasting} onUrl={(source, url) => changeAirPlayAddress.current?.(source, url) ?? false}
         onToggle={play} onSeek={seekTo} />}
     </header>
-    {!casting && !gestures.preview && !gestures.zooming && <div className="player__center">
+    {showClock && !panelOpen && (!hideControls || state.settings.fullscreenClock === 'always') && <FullscreenClock />}
+    {!casting && !swipePreview && !gestures.zooming && <div className="player__center" inert={locked || panelOpen}>
       <button className="player__bigplay" aria-label={t.player.play} tabIndex={-1} onClick={play} disabled={!ready}><Icon name="play" /></button>
       {busy && !error && <span className="spinner" role="status" aria-label={extra.loading} />}
       {error ? <PlaybackError error={error} retry={() => retry()} lines={lines} onChangeLine={changeLine} portalContainer={appHost} /> : null}
     </div>}
-    {gestures.boosting || gestures.preview || gestures.zooming ? <div className="player__gesture" data-speed={dataAttr(gestures.boosting)} role="status">
+    {gestures.boosting || swipePreview || gestures.zooming ? <div className="player__gesture" data-speed={dataAttr(gestures.boosting)} role="status">
       {gestures.zooming ? <>
         <Icon name={gestures.zooming.snapped === 'contain' ? 'fullscreen-exit' : 'fullscreen'} />
         <span>{pinchText}</span>
-      </> : gestures.preview ? <>
-        <Icon name={gestures.preview.delta < 0 ? 'rewind' : 'forward'} />
+      </> : swipePreview ? <>
+        <Icon name={swipePreview.delta < 0 ? 'rewind' : 'forward'} />
         <time>{clock(position)}</time>
-        <span>{gestures.preview.delta > 0 ? '+' : ''}{fmt(t.player.seconds, { n: gestures.preview.delta })}</span>
+        <span>{swipePreview.delta > 0 ? '+' : ''}{fmt(t.player.seconds, { n: swipePreview.delta })}</span>
       </> : <><Icon name="forward" /><span>{fmt(extra.holdSpeed, { speed: gestures.holdRate })}</span></>}
     </div> : <div className="osd" role="status" data-open={dataAttr(feedback)}>{feedback && <><Icon name={feedback.name} /><span>{feedback.text}</span></>}</div>}
     <button className="btn btn--glass player__skip" data-open={dataAttr(!casting && showSkipIntro(time.position, currentMedia ?? {}, state.settings) && upNext === null && !panelOpen)} onClick={() => { if (currentMedia?.intro) seekTo(currentMedia.intro.end) }}>{t.player.skipIntro}</button>
     <div className="upnext" data-open={dataAttr(upNext !== null && !panelOpen)}><div className="upnext__label">{upNext !== null && fmt(t.player.upNext, { n: upNext })}</div><div className="upnext__title">{upcoming !== undefined && episodeHeading(item, upcoming)}</div><div className="upnext__actions"><button className="btn btn--primary btn--sm" onClick={next}>{t.player.playNow}</button><button className="btn btn--ghost btn--sm" onClick={() => setCancelled(true)}>{t.action.cancel}</button></div></div>
-    <div className="player__bottom" data-has-next={dataAttr(mobileFullscreen && hasNext)} hidden={casting || mobileError} inert={casting || hideControls || mobileError} onPointerDown={mobile ? wake : undefined}>
-      <div className="seek" ref={seekBar} role="slider" tabIndex={ready ? 0 : -1} aria-label={t.player.seek} aria-disabled={!ready} aria-valuemin={0} aria-valuemax={time.duration} aria-valuenow={Math.floor(position)} aria-valuetext={clock(position)} data-dragging={dataAttr(dragPosition !== null)}
-        style={{ '--p-ratio': time.duration ? position / time.duration : 0, '--p': time.duration ? 100 * position / time.duration + '%' : '0%', '--h': hover * 100 + '%' } as CSSProperties}
+    <div className="player__bottom" data-has-next={dataAttr(mobileFullscreen && hasNext)} hidden={casting || mobileError} inert={casting || hideControls || mobileError || panelOpen} onPointerDown={mobile ? wake : undefined}>
+      <div className="seek" ref={seekBar} role="slider" tabIndex={ready ? 0 : -1} aria-label={t.player.seek} aria-disabled={!ready} aria-valuemin={0} aria-valuemax={time.duration} aria-valuenow={Math.floor(position)} aria-valuetext={clock(position)} data-dragging={dataAttr(timelineDrag !== null)}
+        style={{ '--h': hover * 100 + '%', ...(!mobile && { '--p-ratio': progress, '--p': progress * 100 + '%' }) } as CSSProperties}
         onClick={legacyTouch && ready ? event => seekTo(ratio(event) * time.duration) : undefined}
         onPointerDown={event => {
           if (!ready || !event.isPrimary || event.button !== 0) return
@@ -1854,32 +2092,31 @@ function PlayerMedia({
           seekDragging.current = true
           const p = ratio(event)
           setHover(p)
-          setDragPosition(p * time.duration)
+          setTimelineDrag(p * time.duration)
         }}
         onPointerMove={event => {
-          if (!event.isPrimary) return
-          const p = ratio(event)
-          seekDragPending.current = { ratio: p, position: p * time.duration }
+          if (!event.isPrimary || (mobile && !seekDragging.current)) return
+          // Pointer events can arrive faster than the screen refreshes. Measure
+          // the bar once with the latest coordinates, including after rotation.
+          seekDragPending.current = { x: event.clientX, y: event.clientY }
           if (seekDragFrame.current) return
           seekDragFrame.current = requestAnimationFrame(() => {
             seekDragFrame.current = 0
             const pending = seekDragPending.current
             seekDragPending.current = null
-            if (!pending) return
-            setHover(pending.ratio)
-            if (seekDragging.current) setDragPosition(pending.position)
+            if (!pending || !seekBar.current) return
+            const p = clamp(playerPointerRatio(seekBar.current, pending.x, pending.y))
+            setHover(p)
+            if (seekDragging.current) setTimelineDrag(p * time.duration)
           })
         }}
         onPointerUp={event => {
           if (!event.isPrimary || !event.currentTarget.hasPointerCapture(event.pointerId)) return
-          seekDragging.current = false
-          if (seekDragFrame.current) { cancelAnimationFrame(seekDragFrame.current); seekDragFrame.current = 0 }
-          seekDragPending.current = null
+          endTimelineDrag()
           if (ready) seekTo(ratio(event) * time.duration)
-          setDragPosition(null)
         }}
-        onPointerCancel={() => { seekDragging.current = false; setDragPosition(null) }}
-        onLostPointerCapture={() => { seekDragging.current = false; setDragPosition(null) }}
+        onPointerCancel={endTimelineDrag}
+        onLostPointerCapture={endTimelineDrag}
         onKeyDown={event => {
           if (!ready || event.ctrlKey || event.metaKey || event.altKey) return
           const step = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? SEEK_STEP_SECONDS
@@ -1890,12 +2127,18 @@ function PlayerMedia({
           seekTo(event.key === 'Home' ? 0 : event.key === 'End' ? time.duration : (video.current?.currentTime ?? time.position) + step)
           if (step) showOsd(step > 0 ? 'forward' : 'rewind', fmt(t.player.seconds, { n: Math.abs(step) }))
         }}>
-        <div className="seek__track">{time.buffered.map((range, i) => <i className="seek__buffer" key={i} style={{ left: range.start / time.duration * 100 + '%', width: (range.end - range.start) / time.duration * 100 + '%' }} />)}<i className="seek__played" /></div><i className="seek__thumb" /><span className="seek__tip">{clock(hover * time.duration)}</span>
+        <div className="seek__track">
+          {time.buffered.map((range, i) => <i className="seek__buffer" key={i} style={{ left: range.start / time.duration * 100 + '%', width: (range.end - range.start) / time.duration * 100 + '%' }} />)}
+          <i className="seek__played" ref={seekFill} style={mobile ? { transform: `scaleX(${progress})` } : undefined} />
+        </div>
+        {mobile ? <span className="seek__cursor" ref={seekCursor} style={{ transform: `translateX(${progress * 100}%)` }}><i className="seek__thumb" /></span>
+          : <i className="seek__thumb" />}
+        <span className="seek__tip">{clock(hover * time.duration)}</span>
       </div>
       <div className="player__bar"><div className="player__group">
         <IconButton name={paused ? 'play' : 'pause'} className="player__play" label={paused ? t.player.play : t.player.pause} shortcut="Space" onClick={play} disabled={Boolean(error)} side="top" />
         {hasNext && !mini && <IconButton name="next" label={t.player.next} shortcut="N" onClick={next} side="top" />}
-        <div className="player__volume"><IconButton name={volumeIcon(volume, muted)} label={level ? t.player.mute : t.player.unmute} shortcut="M" onClick={mute} side="top" />
+        {!mobile && <div className="player__volume"><IconButton name={volumeIcon(volume, muted)} label={level ? t.player.mute : t.player.unmute} shortcut="M" onClick={mute} side="top" />
           <Slider.Root className="slider" min={0} max={100} step={1} value={Math.round(level * 100)} onValueChange={value => setVolume(Number(value) / 100)} onValueCommitted={() => void saveVolume()}>
             <Slider.Control className="slider__control"><Slider.Track className="slider__track"><Slider.Indicator className="slider__range" /><Slider.Thumb className="slider__thumb" aria-label={t.player.volume} onKeyDown={event => {
               // Design steps: arrows move the volume by VOLUME_STEP; up/down also show the level.
@@ -1905,7 +2148,8 @@ function PlayerMedia({
               setVolume(level + direction * VOLUME_STEP, event.key === 'ArrowUp' || event.key === 'ArrowDown')
             }} /></Slider.Track></Slider.Control>
           </Slider.Root>
-        </div><div className="player__time"><time ref={currentTimeLabel}>{clock(position)}</time>{time.duration > 0 && <span><span className="player__time-divider"> / </span><time>{clock(time.duration)}</time></span>}</div>
+        </div>}
+        <div className="player__time"><time ref={currentTimeLabel}>{clock(position)}</time>{time.duration > 0 && <span><span className="player__time-divider"> / </span><time>{clock(time.duration)}</time></span>}</div>
       </div><div className="player__group">
         {mini && <div className="player__mini-actions">
           {speedPicker}
@@ -1922,7 +2166,7 @@ function PlayerMedia({
           <button type="button" className="btn btn--ghost player__danmu-cfg" aria-label={extra.danmuSettings} aria-expanded={danmuOpen} onClick={() => setDanmuOpen(v => !v)}>{extra.danmu}</button>
           {!embedded && danmuPanel}
         </div>
-        {!mini && item.episodes && (legacyPicker
+        {!mini && item.episodes && (inlinePicker
           ? <button ref={pickerButton} className="btn btn--ghost player__episodes" aria-expanded={panelOpen} onClick={() => setPanelOpen(true)}>{t.player.episodes}</button>
           : <Dialog.Trigger className="btn btn--ghost player__episodes">{t.player.episodes}</Dialog.Trigger>)}
         {!mini && speedPicker}
@@ -1934,20 +2178,25 @@ function PlayerMedia({
           label={showExitFullscreen ? t.player.exitFullscreen : t.player.fullscreen} shortcut="F" onClick={toggleFullscreen} side="top" />
       </div></div>
     </div>
+    {gesturesEnabled && !hideControls && dragPosition === null &&
+      <button type="button" className="player__lock" aria-label={extra.lockScreen} onPointerDown={wake} onClick={() => setLocked(true)}>
+        <Icon name="unlock" size="lg" />
+      </button>}
+    {locked && <LockedScreen onUnlock={() => setLocked(false)} />}
     {embedded && danmuPanel && appHost && createPortal(<>
       {fullscreenView && <div className="danmu-sheet__scrim" onClick={() => setDanmuOpen(false)} />}
       {danmuPanel}
     </>, appHost)}
-    {item.episodes && legacyPicker && panelOpen && <>
+    {item.episodes && inlinePicker && panelOpen && <>
       <div className="player__panel-scrim" onClick={() => setPanelOpen(false)} />
-      <div className="player__panel player__panel--dialog" data-open="" ref={panel} role="dialog" aria-label={t.player.episodes}
+      <div className="player__panel player__panel--dialog" data-open="" ref={panel} role="dialog" aria-modal="true" aria-label={t.player.episodes}
         onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setPanelOpen(false) } }}>
         <EpisodePicker item={item} current={episode} onSelect={pickEpisode}
           title={<h2 className="player__panel-title">{t.player.episodes}</h2>}
           close={<button ref={panelClose} className="icon-btn" aria-label={t.action.close} onClick={() => setPanelOpen(false)}><Icon name="close" /></button>} />
       </div>
     </>}
-    {item.episodes && !legacyPicker && <Dialog.Portal container={root}>
+    {item.episodes && !inlinePicker && <Dialog.Portal container={root}>
       <Dialog.Backdrop className="player__panel-scrim" />
       <Dialog.Popup className="player__panel player__panel--dialog" ref={panel} initialFocus={() => {
         const current = panel.current?.querySelector<HTMLElement>('[data-current]')
