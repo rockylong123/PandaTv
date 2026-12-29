@@ -2,6 +2,7 @@ import type { MediaItem, MediaType, Person } from '../../contract/types';
 import type { Credit } from '../../shared/api';
 import { DataError } from './errors';
 import { ADULT_GENRE } from '../adult';
+import { upgradeDoubanImage } from '../../shared/douban-image';
 
 export type Row = Record<string, unknown>;
 export type DoubanKind = 'movie' | 'tv';
@@ -36,7 +37,7 @@ export const imageUrl = (value: unknown): string | null => {
   try {
     const url = new URL(raw.startsWith('//') ? `https:${raw}` : raw);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || !(url.hostname === 'doubanio.com' || url.hostname.endsWith('.doubanio.com'))) return null;
-    return url.href;
+    return upgradeDoubanImage(url.href);
   } catch { return null; }
 };
 /**

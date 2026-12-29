@@ -318,6 +318,11 @@ export const extra = {
   cancelDefault: '取消默认',
   defaultLineOn: '已设为默认线路',
   defaultLineOff: '已取消默认线路',
+  hideFromHome: '不再显示',
+  hideFromHomeToast: '已不再显示，可在设置中恢复',
+  restoreHiddenItems: '恢复隐藏内容',
+  restoreHiddenItemsHint: '已隐藏 {n} 部',
+  restoreHiddenItemsDone: '已恢复隐藏内容',
 } as const
 
 export const dataCopy = {

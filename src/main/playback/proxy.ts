@@ -10,6 +10,7 @@ import { EMPTY_SOURCE_RULES } from '../../shared/source-rules'
 import { ImageCache } from './image-cache'
 import { customMediaScope, isCustomSource } from '../../shared/custom-routes'
 import { headersForTarget } from '../../shared/custom-route-address'
+import { upgradeDoubanImage } from '../../shared/douban-image'
 
 const mediaKey = (url: string, scope?: string) => scope ? `${scope}\n${url}` : url
 
@@ -298,7 +299,7 @@ export class MediaProxy {
   }
 
   registerImage(raw: string): string {
-    const url = validatePublicUrl(raw)
+    const url = validatePublicUrl(upgradeDoubanImage(raw))
     if (!isDoubanImage(url)) throw new Error('图片来源不受支持')
     return this.register({ url: url.href, kind: 'image', preserveTimeline: true, usedAt: Date.now() })
   }

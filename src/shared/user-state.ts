@@ -68,12 +68,31 @@ function normalizeBlockWordsPatch(value: unknown): string[] | null {
   return out
 }
 
+function normalizeHiddenItemsPatch(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > 500) return null
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string' || !/^(?:db-\d{1,16}|vod-[a-f0-9]{24})$/.test(item)) return null
+    if (seen.has(item)) continue
+    seen.add(item)
+    out.push(item)
+  }
+  return out
+}
+
 function settingsPatch(value: unknown): Partial<Settings> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('INVALID_INPUT')
   const result: Record<string, unknown> = {}
   for (const [key, field] of Object.entries(value)) {
     if (key === 'danmuBlockWords') {
       const normalized = normalizeBlockWordsPatch(field)
+      if (!normalized) throw new Error('INVALID_INPUT')
+      result[key] = normalized
+      continue
+    }
+    if (key === 'hiddenItems') {
+      const normalized = normalizeHiddenItemsPatch(field)
       if (!normalized) throw new Error('INVALID_INPUT')
       result[key] = normalized
       continue

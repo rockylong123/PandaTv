@@ -882,6 +882,14 @@
     transition: opacity var(--dur-2) var(--ease-out);
   }
 
+  .app[data-mobile] .m-hero .hero__hide {
+    top: var(--hero-pad);
+    right: var(--hero-pad);
+    z-index: 4;
+    opacity: 0.9;
+    background: rgb(var(--ink-rgb) / 0.45);
+  }
+
   .app[data-mobile] .m-hero .hero__img[data-ambient] {
     object-position: center 30%;
   }

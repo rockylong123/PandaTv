@@ -27,7 +27,7 @@ const DWELL_MS = 1200
 
 export const mediaTypes: MediaType[] = ['tv', 'movie', 'variety', 'anime', 'doc']
 
-const Hero = memo(function Hero({ items, phone = false, sideBoard }: { items: MediaItem[]; phone?: boolean; sideBoard?: RankBoard }) {
+const Hero = memo(function Hero({ items, phone = false, sideBoard, onHide }: { items: MediaItem[]; phone?: boolean; sideBoard?: RankBoard; onHide?: (id: string) => void }) {
   const [selectedId, setSelectedId] = useState<string>()
   const [paused, setPaused] = useState(false)
   const touchStart = useRef<{ x: number; y: number } | null>(null)
@@ -82,6 +82,10 @@ const Hero = memo(function Hero({ items, phone = false, sideBoard }: { items: Me
         </div>
         <span className="m-hero__play" aria-hidden="true"><Icon name="play" /></span>
       </a>
+      {onHide && <button type="button" className="icon-btn hero__hide" aria-label={extra.hideFromHome} title={extra.hideFromHome}
+        onClick={event => { event.stopPropagation(); const next = items[(index + 1) % items.length]; onHide(item.id); if (next) setSelectedId(next.id) }}>
+        <Icon name="eye-off" size="sm" />
+      </button>}
       {items.length > 1 && <div className="m-hero__dots" role="group" aria-label={t.nav.home}>
         {items.map((entry, i) => <button key={entry.id} type="button" className="m-hero__dot" aria-label={entry.title} aria-current={index === i || undefined} data-active={dataAttr(index === i)} onClick={() => setSelectedId(entry.id)}>
           <i className="hero__timer" onAnimationEnd={event => { if (index === i && !touchStart.current && event.animationName === 'mobile-hero-timer') step(1) }} />
@@ -120,6 +124,10 @@ const Hero = memo(function Hero({ items, phone = false, sideBoard }: { items: Me
       {(item.tagline || item.synopsis) && <p className="hero__tagline">{item.tagline || item.synopsis}</p>}
       <div className="hero__actions"><a className="btn btn--primary btn--lg" href={`#/play/${item.id}`}><Icon name="play" />{t.action.play}</a><a className="btn btn--glass btn--lg" href={`#/detail/${item.id}`}>{t.action.detail}</a></div>
     </div>
+    {onHide && <button type="button" className="icon-btn hero__hide" aria-label={extra.hideFromHome} title={extra.hideFromHome}
+      onClick={() => { const next = items[(index + 1) % items.length]; onHide(item.id); if (next) setSelectedId(next.id) }}>
+      <Icon name="eye-off" />
+    </button>}
     {items.length > 1 && <div className="hero__pager"><button type="button" className="icon-btn hero__autoplay" aria-label={paused ? extra.carouselPlay : extra.carouselPause} onClick={() => setPaused(value => !value)}><Icon name={paused ? 'play' : 'pause'} /></button>{items.map((entry, i) => <button className="hero__thumb" key={entry.id} aria-label={entry.title} aria-current={index === i || undefined} data-active={dataAttr(index === i)} onClick={() => setSelectedId(entry.id)}>
       <MediaImage src={entry.backdrop ?? entry.poster} eager /><i className="hero__timer" onAnimationEnd={event => { if (index === i && !paused && event.animationName === 'hero-timer') setSelectedId(items[(i + 1) % items.length].id) }} />
     </button>)}</div>}
@@ -222,36 +230,48 @@ export const HomePage = memo(function HomePage({ formFactor }: { formFactor: For
   // The feed read behind it, and the shelves that follow, arrive here.
   const [newer, setNewer] = useState<HomeFeed>()
   useEffect(() => window.panda.data.onHome(setNewer), [])
-  const { state } = useUser()
+  const { state, dispatch } = useUser()
+  const notify = useNotify()
+  const hidden = useMemo(() => new Set(state.settings.hiddenItems ?? []), [state.settings.hiddenItems])
+  const hideItem = (id: string) => {
+    void dispatch({ type: 'settings', patch: { hiddenItems: [...hidden, id] } })
+      .then(() => notify(extra.hideFromHomeToast))
+      .catch(error => notify(errorText(error)))
+  }
   // The featured titles keep their place (and the slide being shown) while shelves arrive below.
   const feed = newer ?? result.data
-  const hero = feed?.hero ?? []
+  const hero = (feed?.hero ?? []).filter(entry => !hidden.has(entry.id))
   const shelfCount = usePhoneBatch(feed?.shelves.length ?? 0, isPhone ? 2 : 0, '/')
   if (result.error) return <main className="page"><ErrorState error={result.error} retry={result.reload} /></main>
   if (!result.data) return <main className={`page${mobile ? '' : ' page--bleed'}`} aria-busy="true"><div className={mobile ? 'm-hero skel' : 'hero skel'} /><section className="section"><SkeletonGrid count={isPhone ? 6 : 7} /></section></main>
   const data = newer ?? result.data
-  const hasShelf = data.shelves.some(shelf => shelf.kind !== 'continue' || continuing(state.history).length > 0)
-  if (!data.hero.length && !hasShelf) return <main className="page"><EmptyState text={t.channel.empty} /></main>
+  const shelves = data.shelves.map(shelf => {
+    if (shelf.kind === 'continue') return shelf
+    if (shelf.kind === 'rank') return { ...shelf, boards: shelf.boards.map(board => ({ ...board, items: board.items.filter(item => !hidden.has(item.id)) })) }
+    return { ...shelf, items: shelf.items.filter(item => !hidden.has(item.id)) }
+  })
+  const hasShelf = shelves.some(shelf => shelf.kind !== 'continue' || continuing(state.history).length > 0)
+  if (!hero.length && !hasShelf) return <main className="page"><EmptyState text={t.channel.empty} /></main>
   const heroIds = new Set(hero.map(entry => entry.id))
   const sideBoard: RankBoard | undefined = formFactor === 'tablet' && showSidebar && hero.length > 0
     ? (() => {
-      const rank = data.shelves.find(shelf => shelf.kind === 'rank')
+      const rank = shelves.find(shelf => shelf.kind === 'rank')
       if (rank?.kind === 'rank') {
-        const board = rank.boards.find(entry => entry.items.every(item => !heroIds.has(item.id))) ?? rank.boards[0]
+        const board = rank.boards.find(entry => entry.items.length > 0 && entry.items.every(item => !heroIds.has(item.id))) ?? rank.boards.find(entry => entry.items.length > 0)
         if (board) return board
       }
-      const card = data.shelves.find(shelf => shelf.kind === 'poster' || shelf.kind === 'wide')
+      const card = shelves.find(shelf => (shelf.kind === 'poster' || shelf.kind === 'wide') && shelf.items.length > 0)
       if (card && 'items' in card) return { title: card.title, more: card.more, items: card.items.slice(0, 5) }
       return undefined
     })()
     : undefined
-  return <main className={`page${!mobile && data.hero.length ? ' page--bleed' : ''}`}>
-    <Hero items={hero} phone={mobile} sideBoard={sideBoard} />
-    {data.shelves.slice(0, shelfCount).map(shelf => {
+  return <main className={`page${!mobile && hero.length ? ' page--bleed' : ''}`}>
+    <Hero items={hero} phone={mobile} sideBoard={sideBoard} onHide={hideItem} />
+    {shelves.slice(0, shelfCount).map(shelf => {
       if (shelf.kind === 'continue') return <ContinueShelf key={shelf.id} history={continuing(state.history)} />
       if (shelf.kind === 'rank') {
         if (isPhone) return <PhoneRankBoards key={shelf.id} boards={shelf.boards} />
-        const boards = shelf.boards.filter(board => board !== sideBoard)
+        const boards = shelf.boards.filter(board => board !== sideBoard && board.items.length > 0)
         return boards.length > 0 ? <section className="section rank" key={shelf.id}>{boards.map(board => <div className="rank__col" key={board.title}><h2 className="rank__title">{board.title}</h2><ol className="rank__list">{board.items.map((item, i) => <li key={item.id}><a className="rank__item" href={`#/detail/${item.id}`}><span className="rank__num">{i + 1}</span><PosterBox item={item} className="rank__thumb" fallback={false} /><span className="rank__text"><span className="rank__name" title={item.title}>{item.title}</span>{rankSub(item) && <span className="rank__sub" title={rankSub(item) ?? undefined}>{rankSub(item)}</span>}</span>{Boolean(item.score) && <span className="rank__score">{item.score!.toFixed(1)}</span>}</a></li>)}</ol></div>)}</section> : null
       }
       if (mobile && shelf.items.length > 0) {
@@ -1026,6 +1046,12 @@ const PlaybackSettings = memo(function PlaybackSettings({ mobile }: { mobile: bo
         <span>{t.settings.clockModes[fullscreenClock]}</span><Icon name="chevron-down" size="sm" />
       </Choice>
     </div>
+    {(state.settings.hiddenItems?.length ?? 0) > 0 && <div className="setrow">
+      <span className="setrow__label">{fmt(extra.restoreHiddenItemsHint, { n: state.settings.hiddenItems!.length })}</span>
+      <button type="button" className="btn btn--sm" onClick={() => void dispatch({ type: 'settings', patch: { hiddenItems: [] } })
+        .then(() => notify(extra.restoreHiddenItemsDone))
+        .catch(error => notify(errorText(error)))}>{extra.restoreHiddenItems}</button>
+    </div>}
     <RouteSettings />
     <div className="setrow"><span className="setrow__label">电视直播</span><LiveManager /></div>
   </section>

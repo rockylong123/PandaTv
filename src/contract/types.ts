@@ -252,6 +252,8 @@ export interface Settings {
   danmuColorMode?: DanmuColorMode
   /** 弹幕屏蔽词列表 */
   danmuBlockWords?: string[]
+  /** 首页不再显示的片子 id */
+  hiddenItems?: string[]
 }
 
 export interface UserState {

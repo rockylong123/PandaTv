@@ -171,3 +171,23 @@ test('media info panel has no close button and closes when clicking elsewhere', 
   await page.keyboard.press('i')
   await page.locator('.player__info-pop').waitFor({ state: 'hidden' })
 })
+
+test('home carousel hides an item and restores it from settings', async () => {
+  const { page } = desktop
+  await page.evaluate(() => { location.hash = '#/' })
+  await page.locator('.hero__hide').first().waitFor({ state: 'attached', timeout: 40000 })
+  const before = await page.locator('.hero__slide').count()
+  expect(before).toBeGreaterThan(1)
+  await page.locator('.hero__hide').click()
+  await page.waitForTimeout(400)
+  const hidden = await page.evaluate(() => window.panda.user.get().then(s => s.settings.hiddenItems))
+  expect(hidden?.length).toBe(1)
+  expect(await page.locator('.hero__slide').count()).toBe(before - 1)
+
+  await page.evaluate(() => { location.hash = '#/settings' })
+  const restore = page.locator('button').filter({ hasText: extra.restoreHiddenItems })
+  await restore.waitFor({ state: 'visible', timeout: 20000 })
+  await restore.click()
+  await page.waitForTimeout(300)
+  expect(await page.evaluate(() => window.panda.user.get().then(s => s.settings.hiddenItems))).toEqual([])
+})

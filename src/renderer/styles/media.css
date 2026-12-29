@@ -418,6 +418,27 @@
     scale: 1;
   }
 
+  .hero__hide {
+    position: absolute;
+    z-index: 3;
+    top: calc(var(--bar-h) + var(--sp-4));
+    right: var(--gutter);
+    color: var(--c-text);
+    background: rgb(var(--ink-rgb) / 0.42);
+    backdrop-filter: var(--blur-glass);
+    opacity: 0;
+    transition: opacity var(--dur-2) var(--ease-out), background var(--dur-1);
+  }
+
+  .hero:hover .hero__hide,
+  .hero__hide:focus-visible {
+    opacity: 1;
+  }
+
+  .hero__hide:hover {
+    background: rgb(var(--ink-rgb) / 0.7);
+  }
+
   /* 没有横版剧照时：用海报做一层模糊的氛围底 */
   .hero__img[data-ambient],
   .detail__bg[data-ambient] {
