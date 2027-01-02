@@ -7,7 +7,14 @@ var rule = {
   homeUrl: '/',
   url: '/fyclass?page=fypage',
   searchUrl: '/search?q=**&page=fypage',
-  headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36' },
+  headers: {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-Dest': 'document',
+  },
   推荐: ikanList,
   一级: ikanList,
   搜索: ikanList,
@@ -83,7 +90,7 @@ function ikanOfficialPath(value, line, host) {
 }
 
 function ikanHeaders(ctx, referer) {
-  return { ...ctx.headers, Referer: referer, Accept: 'application/json', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors' };
+  return { ...ctx.headers, Referer: referer, Accept: 'application/json', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' };
 }
 
 function ikanPlayUnavailable(response) {
