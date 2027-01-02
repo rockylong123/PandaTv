@@ -90,7 +90,7 @@ function ikanOfficialPath(value, line, host) {
 }
 
 function ikanHeaders(ctx, referer) {
-  return { ...ctx.headers, Referer: referer, Accept: 'application/json', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' };
+  return { ...ctx.headers, Origin: ctx.host, Referer: referer, Accept: 'application/json', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' };
 }
 
 function ikanPlayUnavailable(response) {
