@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { Dialog } from '@base-ui/react/dialog'
 import { Slider } from '@base-ui/react/slider'
@@ -353,13 +353,15 @@ function PlayerMedia({
   const idleFrame = useRef(0)
   const osdTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const volumeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const volumeWrite = useRef<Promise<unknown> | undefined>(undefined)
   const handoffTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const startupWatch = useRef<StartupWatchdog | null>(null)
   const [speed, setSpeed] = useState<Speed>(activeSpeed.current)
   const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>(sessionPreferences.videoFitMode ?? 'contain')
   const [videoZoom, setVideoZoom] = useState(MIN_VIDEO_ZOOM)
-  const [volume, setVolumeState] = useState(state.settings.volume)
-  const [muted, setMuted] = useState(state.settings.muted)
+  // The next player can mount while the previous player's debounced save is in flight.
+  const [volume, setVolumeState] = useState(() => sessionPreferences.pendingAudio?.volume ?? state.settings.volume)
+  const [muted, setMuted] = useState(() => sessionPreferences.pendingAudio?.muted ?? state.settings.muted)
   const [request, setRequest] = useState<{
     revision: number
     retry: boolean
@@ -707,13 +709,21 @@ function PlayerMedia({
     try { await dispatch({ type: 'history:record', entry }) }
     catch (error) { if (mounted.current) notify(errorText(error)) }
   }
-  const saveVolume = async () => {
+  const saveVolume = () => {
+    if (volumeTimer.current === undefined) return volumeWrite.current
     clearTimeout(volumeTimer.current)
-    try { await dispatch({ type: 'settings', patch: { volume: latest.current.volume, muted: latest.current.muted } }) }
-    catch (error) { notify(errorText(error)) }
+    volumeTimer.current = undefined
+    const patch = sessionPreferences.pendingAudio
+    if (!patch) return
+    volumeWrite.current = dispatch({ type: 'settings', patch }).catch(error => {
+      if (sessionPreferences.pendingAudio === patch) sessionPreferences.pendingAudio = undefined
+      notify(errorText(error))
+    })
+    return volumeWrite.current
   }
   const setVolume = (next: number, show = false, mute = false) => {
     const value = clamp(next)
+    sessionPreferences.pendingAudio = { volume: value, muted: mute }
     latest.current.volume = value; latest.current.muted = mute
     setVolumeState(value); setMuted(mute)
     if (video.current) { video.current.volume = value; video.current.muted = installed.current?.frame.active || mute }
@@ -995,7 +1005,8 @@ function PlayerMedia({
     setTimelineDrag(null)
   }
 
-  useEffect(() => {
+  // The first key event can arrive as soon as the video is mounted, before passive effects run.
+  useLayoutEffect(() => {
     mounted.current = true
     const playerRoot = root.current
     const removeFlush = window.panda.app.onBeforeClose(async () => { await controls.current.save(); await controls.current.saveVolume() })
@@ -1079,7 +1090,7 @@ function PlayerMedia({
       playerRoot?.removeEventListener('pointermove', move)
       if (seekDragFrame.current) cancelAnimationFrame(seekDragFrame.current)
       cancelIdle()
-      clearTimeout(osdTimer.current); clearTimeout(volumeTimer.current); clearTimeout(handoffTimer.current)
+      clearTimeout(osdTimer.current); clearTimeout(handoffTimer.current)
       void controls.current.saveVolume()
       if (!embedded && !location.hash.startsWith('#/play/')) void window.panda.window.fullscreen(false)
     }
@@ -1218,13 +1229,13 @@ function PlayerMedia({
           let decodedDuration: number | undefined
           while (verdict.candidateOffsets?.length) {
             const samplePosition = anchor?.position ?? v.currentTime
-            const frame = anchor?.frame ?? (originAttached ? await sampler.sample(v) : undefined)
+            const frame = anchor?.frame ?? (originAttached ? await sampler.sampleForSwitch(v) : undefined)
             checkAbort(signal)
             if (revision !== seekRevision.current) continue alignment
             if (!frame || (!frame.valid && !manualBuiltin)) throw new Error('frames-unavailable')
             const measured = await scorePlaybackOffsets(source, samplePosition,
               verdict.candidateOffsets.slice(0, rules.alignment.sampleLimit), frame, rules.alignment.frameBudgetMs, START_MS, signal, nativeHls,
-              rules.alignment.similarityThreshold, sampler.sample)
+              rules.alignment.similarityThreshold, sampler.sampleForSwitch)
             checkAbort(signal)
             if (revision !== seekRevision.current) continue alignment
             decodedDuration = measured.decodedDuration
